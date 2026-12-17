@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { IncidentList, tunnelName } from '../common.tsx';
 import {
   activeUplink,
+  friendlyUplink,
   egressFor,
   health,
   incidents,
@@ -290,8 +291,16 @@ function InternetCard(props: { item: Health }) {
         />
       ) : (
         <>
-          <p className="wl-card-sub wl-muted">
-            {u ? (u.interface || u.id) + (u.device ? ' · ' + u.device : '') : 'Internet uplink'}
+          <p
+            className="wl-card-sub wl-muted"
+            title={u ? (u.interface || u.id) + (u.device ? ' · ' + u.device : '') : undefined}
+          >
+            {u
+              ? (() => {
+                  const label = friendlyUplink(u.id, u.interface, u.device);
+                  return label.sub ? label.title + ' · ' + label.sub : label.title;
+                })()
+              : 'Internet uplink'}
             {p.down ? ' · down since ' : ''}
             {p.down && <When at={p.down.start} />}
           </p>

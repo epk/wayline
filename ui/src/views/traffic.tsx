@@ -1,6 +1,7 @@
 import { Button } from '@ui-sdk/react/button';
 import { useMemo } from 'react';
 import { Chart, type Line } from '../chart.tsx';
+import { friendlyUplink, isWifiUplink } from '../derived.ts';
 import { bits, bytes, dash, finite, span } from '../format.ts';
 import { column, some, times } from '../series.ts';
 import { busy, can, enableSetting, state, telemetryData } from '../store.ts';
@@ -90,13 +91,19 @@ function SqmRate(props: {
 
 export function SqmPanel(props: { sqm: SqmView }) {
   const { sqm } = props;
+  const links = sqm.active
+    ? sqm.links.filter(
+        (l) =>
+          !(l.id === 'wan' && l.dlAction === 'missing_qdisc' && l.ulAction === 'missing_qdisc'),
+      )
+    : sqm.links;
   return (
     <Panel
       id="wl-traffic-sqm"
       title="Adaptive SQM (CAKE)"
       sub={sqm.active ? 'Adjusting CAKE ceilings from RTT.' : 'Waiting for baseline RTT.'}
     >
-      {sqm.links.length ? (
+      {links.length ? (
         <div
           className="wl-scroll wl-stack"
           tabIndex={0}
@@ -122,41 +129,45 @@ export function SqmPanel(props: { sqm: SqmView }) {
               </tr>
             </thead>
             <tbody>
-              {sqm.links.map((l) => (
-                <tr key={l.id}>
-                  <th scope="row">
-                    {l.name}
-                    <small className="wl-block wl-muted">
-                      {l.egressDevice} / {l.ingressDevice}
-                    </small>
-                  </th>
-                  <SqmRate
-                    label="Download"
-                    cap={l.dlKbps}
-                    live={l.rxKbps}
-                    liveTag="RX"
-                    action={l.dlAction}
-                  />
-                  <SqmRate
-                    label="Upload"
-                    cap={l.ulKbps}
-                    live={l.txKbps}
-                    liveTag="TX"
-                    action={l.ulAction}
-                  />
-                  <td className="wl-n wl-num" data-label="Baseline / Delta RTT">
-                    {finite(l.baselineMs) ? l.baselineMs.toFixed(1) + ' ms' : dash}
-                    <small className="wl-block wl-muted">
-                      {finite(l.deltaMs)
-                        ? (l.deltaMs >= 0 ? '+' : '') + l.deltaMs.toFixed(1) + ' ms'
-                        : dash}
-                    </small>
-                  </td>
-                  <td className="wl-n wl-num" data-label="Adjustments">
-                    {l.adjustments}
-                  </td>
-                </tr>
-              ))}
+              {links.map((l) => {
+                const isUplink = l.id === 'wan' || isWifiUplink(l.id, l.egressDevice);
+                const label = isUplink
+                  ? friendlyUplink(l.id, l.name, l.egressDevice)
+                  : { title: l.name, sub: '' };
+                return (
+                  <tr key={l.id}>
+                    <th scope="row" title={l.egressDevice + ' / ' + l.ingressDevice}>
+                      {label.title}
+                      {label.sub && <small className="wl-block wl-muted">{label.sub}</small>}
+                    </th>
+                    <SqmRate
+                      label="Download"
+                      cap={l.dlKbps}
+                      live={l.rxKbps}
+                      liveTag="RX"
+                      action={l.dlAction}
+                    />
+                    <SqmRate
+                      label="Upload"
+                      cap={l.ulKbps}
+                      live={l.txKbps}
+                      liveTag="TX"
+                      action={l.ulAction}
+                    />
+                    <td className="wl-n wl-num" data-label="Baseline / Delta RTT">
+                      {finite(l.baselineMs) ? l.baselineMs.toFixed(1) + ' ms' : dash}
+                      <small className="wl-block wl-muted">
+                        {finite(l.deltaMs)
+                          ? (l.deltaMs >= 0 ? '+' : '') + l.deltaMs.toFixed(1) + ' ms'
+                          : dash}
+                      </small>
+                    </td>
+                    <td className="wl-n wl-num" data-label="Adjustments">
+                      {l.adjustments}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -175,19 +186,23 @@ export function TrafficView() {
     if (!doc) return null;
     const x = times(doc);
     const col = (c: Column | undefined) => column(doc, c);
-    const ifaces = doc.interfaces.map((i, n) => ({
-      id: i.id,
-      name: i.name + (i.device && i.device !== i.name ? ' (' + i.device + ')' : ''),
-      kind: i.kind,
-      color: palette[n % palette.length],
-      rx: col(i.rxBps),
-      tx: col(i.txBps),
-      rxPeak: col(i.rxPeakBps),
-      txPeak: col(i.txPeakBps),
-      errors: col(i.errors),
-      drops: col(i.drops),
-      handshake: col(i.handshakeAgeMax),
-    }));
+    const ifaces = doc.interfaces.map((i, n) => {
+      const label =
+        i.kind === 'uplink' ? friendlyUplink(i.id, i.name, i.device) : { title: i.name, sub: '' };
+      return {
+        id: i.id,
+        name: label.sub ? label.title + ' (' + label.sub + ')' : label.title,
+        kind: i.kind,
+        color: palette[n % palette.length],
+        rx: col(i.rxBps),
+        tx: col(i.txBps),
+        rxPeak: col(i.rxPeakBps),
+        txPeak: col(i.txPeakBps),
+        errors: col(i.errors),
+        drops: col(i.drops),
+        handshake: col(i.handshakeAgeMax),
+      };
+    });
     const counters: Line[] = [];
     const counterYs: Column[] = [];
     ifaces.forEach((i) => {
@@ -253,12 +268,16 @@ export function TrafficView() {
               <tbody>
                 {t.interfaces.map((i) => {
                   const stale = finite(i.handshakeAge) && i.handshakeAge > handshakeLimit;
+                  const label =
+                    i.kind === 'uplink'
+                      ? friendlyUplink(i.id, i.name, i.device)
+                      : { title: i.name, sub: '' };
                   return (
                     <tr key={i.id}>
-                      <th scope="row">
-                        {i.name}
+                      <th scope="row" title={i.device || undefined}>
+                        {label.title}
                         <small className="wl-block wl-muted">
-                          {i.device && i.device !== i.name ? i.device + ', ' : ''}
+                          {label.sub ? label.sub + ' · ' : ''}
                           {i.kind}
                         </small>
                       </th>

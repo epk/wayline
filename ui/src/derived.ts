@@ -105,6 +105,28 @@ const down = (ids: string[]): Incident | null =>
 
 export const activeUplink = computed(() => state.value.uplinks.find((u) => u.active) || null);
 
+export function isWifiUplink(id: string, device?: string | null): boolean {
+  const w = state.value.wifi;
+  if (!w) return false;
+  if (w.uplink && (id === w.uplink || (id === 'wan' && activeUplink.value?.id === w.uplink)))
+    return true;
+  if (device && w.interface && device === w.interface) return true;
+  return false;
+}
+
+export function friendlyUplink(
+  id: string,
+  name?: string | null,
+  device?: string | null,
+): { title: string; sub: string } {
+  if (isWifiUplink(id, device)) {
+    const ssid = state.value.wifi.link?.ssid || '';
+    return { title: 'Wi-Fi Uplink', sub: ssid };
+  }
+  const clean = name || (id.startsWith(uplinkPrefix) ? id.slice(uplinkPrefix.length) : id);
+  return { title: clean === 'wan' ? 'WAN' : clean, sub: '' };
+}
+
 export const internet = computed<PathHealth | null>(() => {
   const s = state.value;
   if (!s.config.directWan) return null;

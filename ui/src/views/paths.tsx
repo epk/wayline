@@ -17,6 +17,7 @@ import {
   latencyX,
   liveLoss,
   tunnelLoss,
+  friendlyUplink,
   uplinkLoss,
   uplinkPrefix,
   type Loss,
@@ -224,12 +225,11 @@ function TunnelTable() {
   const uplinks = s.config.directWan
     ? s.uplinks.slice().sort((a, b) => Number(b.active) - Number(a.active))
     : [];
-  const uplinkName = (u: Uplink) =>
-    !u.active
-      ? u.interface || u.id
-      : u.interface
-        ? 'Direct internet (' + u.interface + ')'
-        : 'Direct internet';
+  const uplinkName = (u: Uplink) => {
+    const label = friendlyUplink(u.id, u.interface, u.device);
+    const full = label.sub ? label.title + ' (' + label.sub + ')' : label.title;
+    return !u.active ? full : 'Direct internet · ' + full;
+  };
   const unmeasurable = (u: Uplink) =>
     u.state === 'route_mismatch' || u.state === 'route_unavailable';
   const metric = (label: string, value: ReactNode, sub?: ReactNode, title?: string) => (
