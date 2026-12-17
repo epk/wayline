@@ -161,6 +161,18 @@ pub enum Observation {
     Connected(Box<Reading>),
 }
 
+const fn band_of(frequency: u32) -> u8 {
+    match frequency {
+        0..3_000 => 2,
+        3_000..5_925 => 5,
+        _ => 6,
+    }
+}
+
+const fn same_band(left: u32, right: u32) -> bool {
+    band_of(left) == band_of(right)
+}
+
 fn generation(mode: Option<&str>, frequency: Option<u32>) -> (Option<&'static str>, &'static str) {
     match mode {
         Some("EHT") => (Some("EHT"), "be"),
@@ -305,7 +317,19 @@ impl<S: Source> Sampler<S> {
             (serving.security.clone(), serving.ssid.clone())
         });
         let channels = self.source.survey(item.index).unwrap_or_default();
-        let in_use = channels.iter().find(|channel| channel.in_use);
+        let in_use = frequency
+            .and_then(|freq| {
+                channels
+                    .iter()
+                    .find(|channel| channel.frequency == freq && channel.in_use)
+            })
+            .or_else(|| {
+                channels.iter().find(|channel| {
+                    channel.in_use
+                        && frequency.is_none_or(|freq| same_band(channel.frequency, freq))
+                })
+            })
+            .or_else(|| channels.iter().find(|channel| channel.in_use));
         let channel = channels
             .iter()
             .find(|channel| Some(channel.frequency) == frequency)
