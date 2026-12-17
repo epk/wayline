@@ -496,31 +496,80 @@ pub fn openwrt_set_tunnel_enabled(section_id: &str, enabled: bool) -> Result<()>
     Ok(())
 }
 
-pub fn ensure_cake_qdisc(device: &str) {
+pub fn ensure_cake_qdisc(device: &str, ingress: &str) {
     if platform() != Platform::OpenWrt {
         return;
     }
-    if let Ok(existing) = wayline_support::text("tc", &["qdisc", "show", "dev", device], 8192, 2)
-        && existing.contains("qdisc cake")
-    {
-        return;
+    let has_egress = wayline_support::text("tc", &["qdisc", "show", "dev", device], 8192, 2)
+        .is_ok_and(|existing| existing.contains("qdisc cake"));
+    if !has_egress {
+        let _ = wayline_support::text(
+            "tc",
+            &[
+                "qdisc",
+                "replace",
+                "dev",
+                device,
+                "root",
+                "cake",
+                "besteffort",
+                "nat",
+                "wash",
+            ],
+            4096,
+            2,
+        );
     }
-    let _ = wayline_support::text(
-        "tc",
-        &[
-            "qdisc",
-            "replace",
-            "dev",
-            device,
-            "root",
-            "cake",
-            "besteffort",
-            "nat",
-            "wash",
-        ],
-        4096,
-        2,
-    );
+    let has_ingress = wayline_support::text("tc", &["qdisc", "show", "dev", ingress], 8192, 2)
+        .is_ok_and(|existing| existing.contains("qdisc cake"));
+    if !has_ingress {
+        if wayline_support::text("ip", &["link", "show", ingress], 4096, 2).is_err()
+            && wayline_support::text(
+                "ip",
+                &["link", "add", "name", ingress, "type", "ifb"],
+                4096,
+                2,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = wayline_support::text("ip", &["link", "set", ingress, "up"], 4096, 2);
+        let _ = wayline_support::text(
+            "tc",
+            &[
+                "qdisc",
+                "replace",
+                "dev",
+                ingress,
+                "root",
+                "cake",
+                "besteffort",
+                "ingress",
+                "nat",
+                "wash",
+            ],
+            4096,
+            2,
+        );
+        let _ = wayline_support::text(
+            "tc",
+            &[
+                "qdisc", "replace", "dev", device, "handle", "ffff:", "ingress",
+            ],
+            4096,
+            2,
+        );
+        let _ = wayline_support::text(
+            "tc",
+            &[
+                "filter", "replace", "dev", device, "parent", "ffff:", "protocol", "all", "prio",
+                "10", "matchall", "action", "mirred", "egress", "redirect", "dev", ingress,
+            ],
+            4096,
+            2,
+        );
+    }
 }
 
 #[cfg(test)]

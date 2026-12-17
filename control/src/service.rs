@@ -110,7 +110,7 @@ fn apply(config: &Settings, inventory: Option<&Inventory>) -> Result<()> {
         && let Some(inventory) = inventory
     {
         for path in router::monitored(config, inventory) {
-            native::ensure_cake_qdisc(&path.interface);
+            native::ensure_cake_qdisc(&path.interface, &router::ifb_for(&path.interface));
         }
     }
     let desired = inventory

@@ -743,7 +743,7 @@ pub fn check_capacity(settings: &Settings, inventory: &Inventory) -> Result<()> 
     Ok(())
 }
 
-fn ifb_for(device: &str) -> String {
+pub fn ifb_for(device: &str) -> String {
     let mut name = format!("ifb4{device}");
     let mut end = name.len().min(15);
     while !name.is_char_boundary(end) {
