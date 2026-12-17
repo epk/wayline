@@ -107,11 +107,14 @@ fn rpcd_unwrap(raw: &str) -> String {
     if trimmed.is_empty() {
         return "{}".into();
     }
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && map.len() == 1
-        && let Some(Value::String(payload)) = map.get("payload")
-    {
-        return payload.clone();
+    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(Value::String(payload)) = map.get("payload") {
+            return payload.clone();
+        }
+        map.remove("ubus_rpc_session");
+        if let Ok(cleaned) = serde_json::to_string(&Value::Object(map)) {
+            return cleaned;
+        }
     }
     trimmed.to_owned()
 }

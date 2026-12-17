@@ -106,19 +106,63 @@
   cursor: revert-layer;
   text-decoration: revert-layer;
 }
+.wl :where(header, footer) {
+  position: revert-layer;
+  width: revert-layer;
+  color: revert-layer;
+  font-size: revert-layer;
+  text-align: revert-layer;
+  white-space: revert-layer;
+  overflow: revert-layer;
+}
+.wl header::after {
+  content: none;
+  display: none;
+}
 .wl :where(h1, h2, h3, h4, h5, h6) {
+  font-size: revert-layer;
   font-weight: revert-layer;
+  line-height: revert-layer;
   text-decoration: revert-layer;
+  color: revert-layer;
+  background: revert-layer;
+  border: revert-layer;
+  border-radius: revert-layer;
+  box-shadow: revert-layer;
+  display: revert-layer;
+  width: revert-layer;
 }
 .wl :where(button, input, optgroup, option, select, textarea) {
   border: revert-layer;
   outline: revert-layer;
+  height: revert-layer;
+  line-height: revert-layer;
+  border-radius: revert-layer;
+  box-shadow: revert-layer;
+  background-image: revert-layer;
+  color: revert-layer;
 }
-.wl :where(input, textarea) {
+.wl label > input[type='checkbox'],
+.wl label > input[type='radio'] {
+  position: revert-layer;
+  top: revert-layer;
+  right: revert-layer;
+  vertical-align: revert-layer;
+}
+.wl :where(input, textarea, select) {
   background-color: revert-layer;
+}
+.wl :where(code, kbd, samp) {
+  background: revert-layer;
+  color: revert-layer;
+  border-radius: revert-layer;
 }
 .wl :where(ol, ul) {
   list-style: revert-layer;
+  line-height: revert-layer;
+}
+.wl :where(li) {
+  list-style-type: revert-layer;
 }
 .wl :where(p) {
   line-height: revert-layer;
@@ -137,6 +181,8 @@
   min-width: revert-layer;
   text-indent: revert-layer;
   border-spacing: revert-layer;
+  font-size: revert-layer;
+  overflow-y: revert-layer;
 }
 .wl :where(thead) {
   height: revert-layer;
@@ -145,6 +191,12 @@
 }
 .wl :where(td, th) {
   text-align: revert-layer;
+}
+.wl table > :is(thead, tbody, tfoot) > tr > :is(th, td) {
+  padding: revert-layer;
+}
+.wl footer > a {
+  color: revert-layer;
 }
 .wl-probe {
   color-scheme: light dark;

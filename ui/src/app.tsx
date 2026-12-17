@@ -277,7 +277,7 @@ function Dashboard() {
     for (const node of [document.documentElement, document.body])
       watcher.observe(node, {
         attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme'],
+        attributeFilter: ['class', 'style', 'data-theme', 'data-argon-mode'],
       });
     return () => {
       media.removeEventListener('change', detect);
