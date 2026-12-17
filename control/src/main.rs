@@ -27,6 +27,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 
 fn parse<T: DeserializeOwned>(raw: &str) -> Result<T> {
@@ -49,26 +50,19 @@ fn privileged() -> Result<()> {
     runtime::directory(Path::new(runtime::RUNTIME))
 }
 
-fn run() -> Result<Value> {
-    privileged()?;
-    let mut arguments = std::env::args().skip(1);
-    let method = arguments.next().context("An operation is required.")?;
-    let raw = arguments.next().unwrap_or_else(|| "{}".into());
-    ensure!(
-        raw.len() <= 32_768 && arguments.next().is_none(),
-        "Invalid request size."
-    );
-    match method.as_str() {
+fn dispatch(method: &str, raw: &str) -> Result<Value> {
+    ensure!(raw.len() <= 32_768, "Invalid request size.");
+    match method {
         "get_state" => reply(api::state()?),
-        "get_history" => encoding::reply(&raw, &api::history(&parse(&raw)?)?),
-        "get_wifi_history" => encoding::reply(&raw, &api::wifi_history(&parse(&raw)?)?),
-        "get_telemetry_history" => encoding::reply(&raw, &api::telemetry_history(&parse(&raw)?)?),
+        "get_history" => encoding::reply(raw, &api::history(&parse(raw)?)?),
+        "get_wifi_history" => encoding::reply(raw, &api::wifi_history(&parse(raw)?)?),
+        "get_telemetry_history" => encoding::reply(raw, &api::telemetry_history(&parse(raw)?)?),
         "get_diagnostics" => reply(api::checkup()?),
-        "purge_history" => api::purge_history(&parse(&raw)?),
-        "set_config" => api::set_config(parse(&raw)?),
-        "select_tunnel" => api::select(&parse(&raw)?),
-        "set_tunnel_enabled" => api::set_tunnel_enabled(&parse(&raw)?),
-        "check_update" | "install_update" => api::start_update(&method),
+        "purge_history" => api::purge_history(&parse(raw)?),
+        "set_config" => api::set_config(parse(raw)?),
+        "select_tunnel" => api::select(&parse(raw)?),
+        "set_tunnel_enabled" => api::set_tunnel_enabled(&parse(raw)?),
+        "check_update" | "install_update" => api::start_update(method),
         "clear_update" => api::clear_update(),
         "tick" => applied(service::tick()),
         "restart" => applied(service::restart()),
@@ -79,6 +73,92 @@ fn run() -> Result<Value> {
         "running" | "status" => applied(service::running()),
         "enabled" => applied(service::enabled()),
         _ => anyhow::bail!("Unknown operation {method}. Run wayline-ctl help."),
+    }
+}
+
+fn run() -> Result<Value> {
+    privileged()?;
+    let mut arguments = std::env::args().skip(1);
+    let method = arguments.next().context("An operation is required.")?;
+    let raw = arguments.next().unwrap_or_else(|| "{}".into());
+    ensure!(arguments.next().is_none(), "Invalid request size.");
+    dispatch(&method, &raw)
+}
+
+fn rpcd_list() -> Value {
+    json!({
+        "get_state": {},
+        "get_history": {"payload": "str"},
+        "get_wifi_history": {"payload": "str"},
+        "get_telemetry_history": {"payload": "str"},
+        "get_diagnostics": {},
+        "purge_history": {"payload": "str"},
+        "set_config": {"payload": "str"},
+        "select_tunnel": {"payload": "str"},
+        "set_tunnel_enabled": {"payload": "str"},
+        "check_update": {},
+        "install_update": {},
+        "clear_update": {}
+    })
+}
+
+fn rpcd_unwrap(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".into();
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+        && map.len() == 1
+        && let Some(Value::String(payload)) = map.get("payload")
+    {
+        return payload.clone();
+    }
+    trimmed.to_owned()
+}
+
+fn rpcd(action: Option<&str>, method: Option<&str>) -> Option<Result<bool>> {
+    match (action, method) {
+        (Some("list"), None) => {
+            println!("{}", rpcd_list());
+            Some(Ok(true))
+        }
+        (Some("call"), Some(method)) => {
+            let result = (|| -> Result<Value> {
+                privileged()?;
+                ensure!(
+                    matches!(
+                        method,
+                        "get_state"
+                            | "get_history"
+                            | "get_wifi_history"
+                            | "get_telemetry_history"
+                            | "get_diagnostics"
+                            | "purge_history"
+                            | "set_config"
+                            | "select_tunnel"
+                            | "set_tunnel_enabled"
+                            | "check_update"
+                            | "install_update"
+                            | "clear_update"
+                    ),
+                    "Unknown RPC method {method}."
+                );
+                let mut input = String::new();
+                std::io::stdin()
+                    .take(32_769)
+                    .read_to_string(&mut input)
+                    .context("Could not read RPC request.")?;
+                let payload = rpcd_unwrap(&input);
+                dispatch(method, &payload)
+            })();
+            let envelope = match result {
+                Ok(value) => json!({"ok":true,"result":value}),
+                Err(error) => json!({"ok":false,"error":error.to_string()}),
+            };
+            println!("{envelope}");
+            Some(Ok(true))
+        }
+        _ => None,
     }
 }
 
@@ -142,11 +222,25 @@ fn main() {
     let mut arguments = std::env::args().skip(1);
     let command = arguments.next().unwrap_or_default();
     let option = arguments.next();
+    let third = arguments.next();
     if command.is_empty() {
         eprintln!("{HELP}");
         std::process::exit(2);
     }
-    if let Some(outcome) = human(&command, option.as_deref()) {
+    if command == "rpcd"
+        && let Some(outcome) = rpcd(option.as_deref(), third.as_deref())
+    {
+        match outcome {
+            Ok(healthy) => std::process::exit(i32::from(!healthy)),
+            Err(error) => {
+                eprintln!("wayline-ctl: {error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if third.is_none()
+        && let Some(outcome) = human(&command, option.as_deref())
+    {
         match outcome {
             Ok(healthy) => std::process::exit(i32::from(!healthy)),
             Err(error) => {

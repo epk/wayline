@@ -321,21 +321,33 @@ const { core, ...lazy } = entries;
 const manifest = { base, core, entries: lazy, deps };
 const manifestId = '\0wayline-manifest';
 
+const manifestPlugin = {
+  name: 'wayline-manifest',
+  resolveId: (id) => (id === manifestId ? id : null),
+  load: (id) => (id === manifestId ? `export const manifest = ${JSON.stringify(manifest)};` : null),
+};
+
 await build({
   ...shared,
   input: root + 'src/glinet.ts',
-  plugins: [
-    {
-      name: 'wayline-manifest',
-      resolveId: (id) => (id === manifestId ? id : null),
-      load: (id) =>
-        id === manifestId ? `export const manifest = ${JSON.stringify(manifest)};` : null,
-    },
-  ],
+  plugins: [manifestPlugin],
   output: {
     file: entry,
     format: 'cjs',
     exports: 'default',
+    codeSplitting: false,
+    minify,
+    comments,
+  },
+});
+
+await build({
+  ...shared,
+  input: root + 'src/openwrt.ts',
+  plugins: [manifestPlugin],
+  output: {
+    file: root + 'dist/wayline-openwrt.js',
+    format: 'esm',
     codeSplitting: false,
     minify,
     comments,

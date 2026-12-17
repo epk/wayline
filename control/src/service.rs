@@ -105,6 +105,14 @@ pub fn restart() -> Result<()> {
 }
 
 fn apply(config: &Settings, inventory: Option<&Inventory>) -> Result<()> {
+    if config.sqm_autorate
+        && config.enabled
+        && let Some(inventory) = inventory
+    {
+        for path in router::monitored(config, inventory) {
+            native::ensure_cake_qdisc(&path.interface);
+        }
+    }
     let desired = inventory
         .map(|inventory| router::monitor(config, inventory, &Resolved::read()))
         .filter(|desired| {
@@ -232,6 +240,18 @@ pub fn lifecycle(lifecycle: Lifecycle) -> Result<()> {
     }
     schedule(cron, lifecycle)?;
     let _ = wayline_support::text("/etc/init.d/cron", &["reload"], 8192, 10);
+    if native::platform() == native::Platform::OpenWrt {
+        let _ = wayline_support::text("/etc/init.d/rpcd", &["restart"], 8192, 10);
+        if let Ok(entries) = fs::read_dir("/tmp") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("luci-indexcache") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     if lifecycle == Lifecycle::Enable {
         let _ = delete();
         runtime::writing("reconcile", reconcile_inner)?;

@@ -105,7 +105,7 @@ impl Source for Kernel {
 
 pub fn valid_device(name: &str) -> bool {
     (1..=15).contains(&name.len())
-        && name != "lo"
+        && !matches!(name, "lo" | "." | "..")
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))

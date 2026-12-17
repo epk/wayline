@@ -1,13 +1,21 @@
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 use wayline_support::FIRMWARE_CONTRACTS;
 
 pub const MAX_TUNNELS: usize = 8;
+pub const OPENWRT_EXIT_PRIORITY: u32 = 6100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Glinet,
+    OpenWrt,
+}
 
 #[derive(Deserialize)]
 pub struct List {
@@ -56,7 +64,10 @@ impl Tunnel {
 
 impl List {
     pub fn read() -> Result<Self> {
-        call("get_tunnel", &json!({}))
+        match platform() {
+            Platform::Glinet => call("get_tunnel", &json!({})),
+            Platform::OpenWrt => openwrt_list(),
+        }
     }
 
     pub fn only_changed(&self, after: &Self, number: u32) -> bool {
@@ -75,7 +86,9 @@ impl List {
 }
 
 const MINIMUM: [u32; 3] = [4, 9, 0];
+const MINIMUM_OPENWRT: [u32; 3] = [24, 10, 0];
 const VPN_MODULE: &str = "/usr/lib/oui-httpd/rpc/vpn-client";
+const OPENWRT_RELEASE: &str = "/etc/openwrt_release";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,47 +187,117 @@ fn decide(firmware: &str, digest: Option<&str>) -> (Level, bool, String) {
     }
 }
 
-fn assess() -> Compat {
-    let firmware = fs::read_to_string("/etc/glversion").unwrap_or_default();
-    let firmware = firmware.trim();
-    let digest = wayline_support::read(Path::new(VPN_MODULE), 131_072)
-        .ok()
-        .map(|data| wayline_support::digest(&data));
-    let (level, verified, message) = decide(firmware, digest.as_deref());
-    Compat {
-        features: features(level),
-        level,
-        verified,
-        firmware: if firmware.is_empty() {
-            "unknown".into()
-        } else {
-            firmware.into()
-        },
-        message,
-    }
+fn openwrt_release(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("DISTRIB_RELEASE=")?;
+        let value = value.trim().trim_matches('\'').trim_matches('"').trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
 }
 
-fn assessed() -> &'static Compat {
-    static ASSESSED: OnceLock<Compat> = OnceLock::new();
+fn decide_openwrt(release: &str, has_tools: bool) -> (Level, bool, String) {
+    if !has_tools {
+        return (
+            Level::Unsupported,
+            false,
+            "OpenWrt network tools (ip, uci) are missing.".into(),
+        );
+    }
+    if release.eq_ignore_ascii_case("snapshot") {
+        return (Level::Full, true, String::new());
+    }
+    let Some(number) = version(release) else {
+        return (
+            Level::Unsupported,
+            false,
+            "Cannot read the OpenWrt release version.".into(),
+        );
+    };
+    if number < MINIMUM_OPENWRT {
+        return (
+            Level::Full,
+            false,
+            format!(
+                "OpenWrt {release} is older than 24.10.0. Wayline was tested on OpenWrt 25.12+."
+            ),
+        );
+    }
+    (Level::Full, true, String::new())
+}
+
+fn assess() -> (Platform, Compat) {
+    let glversion = fs::read_to_string("/etc/glversion").unwrap_or_default();
+    let glversion = glversion.trim();
+    if !glversion.is_empty() {
+        let digest = wayline_support::read(Path::new(VPN_MODULE), 131_072)
+            .ok()
+            .map(|data| wayline_support::digest(&data));
+        let (level, verified, message) = decide(glversion, digest.as_deref());
+        return (
+            Platform::Glinet,
+            Compat {
+                features: features(level),
+                level,
+                verified,
+                firmware: glversion.into(),
+                message,
+            },
+        );
+    }
+    if let Ok(release_file) = fs::read_to_string(OPENWRT_RELEASE)
+        && let Some(release) = openwrt_release(&release_file)
+    {
+        let has_tools = Path::new("/sbin/ip").exists() && Path::new("/sbin/uci").exists();
+        let (level, verified, message) = decide_openwrt(&release, has_tools);
+        return (
+            Platform::OpenWrt,
+            Compat {
+                features: features(level),
+                level,
+                verified,
+                firmware: format!("OpenWrt {release}"),
+                message,
+            },
+        );
+    }
+    let (level, verified, message) = decide("", None);
+    (
+        Platform::Glinet,
+        Compat {
+            features: features(level),
+            level,
+            verified,
+            firmware: "unknown".into(),
+            message,
+        },
+    )
+}
+
+fn assessed() -> &'static (Platform, Compat) {
+    static ASSESSED: OnceLock<(Platform, Compat)> = OnceLock::new();
     ASSESSED.get_or_init(assess)
 }
 
+pub fn platform() -> Platform {
+    assessed().0
+}
+
 pub fn compat() -> Compat {
-    assessed().clone()
+    assessed().1.clone()
 }
 
 pub fn require(level: Level) -> Result<()> {
-    let compat = assessed();
+    let compat = &assessed().1;
     ensure!(compat.level >= level, "{}", compat.message);
     Ok(())
 }
 
 pub fn contract() -> bool {
-    assessed().level == Level::Full
+    assessed().1.level == Level::Full
 }
 
 pub fn supported() -> bool {
-    assessed().level >= Level::Monitoring
+    assessed().1.level >= Level::Monitoring
 }
 
 pub fn bus<T: DeserializeOwned>(object: &str, method: &str, params: &Value) -> Result<T> {
@@ -265,9 +348,184 @@ pub fn call<T: DeserializeOwned>(method: &str, params: &Value) -> Result<T> {
     Ok(reply.result)
 }
 
+fn parse_exit_rule(output: &str) -> (Option<u32>, String) {
+    let prefix = format!("{OPENWRT_EXIT_PRIORITY}:");
+    let Some(line) = output
+        .lines()
+        .find(|line| line.trim_start().starts_with(&prefix))
+    else {
+        return (None, String::new());
+    };
+    let mut tokens = line.split_whitespace();
+    let table = loop {
+        match tokens.next() {
+            Some("lookup") => break tokens.next().and_then(|value| value.parse::<u32>().ok()),
+            Some(_) => {}
+            None => break None,
+        }
+    };
+    (table, line.trim().to_owned())
+}
+
+pub fn active_exit_rule() -> Result<String> {
+    let output = wayline_support::text("ip", &["rule", "show"], 32_768, 3)?;
+    Ok(parse_exit_rule(&output).1)
+}
+
+pub fn openwrt_active_table() -> Result<Option<u32>> {
+    let output = wayline_support::text("ip", &["rule", "show"], 32_768, 3)?;
+    Ok(parse_exit_rule(&output).0)
+}
+
+pub fn openwrt_lan_device(network: &Map<String, Value>) -> String {
+    network
+        .get("lan")
+        .and_then(|section| section.get("device").or_else(|| section.get("ifname")))
+        .and_then(Value::as_str)
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 15
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        })
+        .unwrap_or("br-lan")
+        .to_owned()
+}
+
+pub fn openwrt_list() -> Result<List> {
+    let mut response: Map<String, Value> = bus("uci", "get", &json!({"config":"network"}))?;
+    let Some(Value::Object(network)) = response.remove("values") else {
+        anyhow::bail!("Unknown UCI network schema.");
+    };
+    let active = openwrt_active_table()?;
+    let mut tunnels = Vec::new();
+    for (id, value) in &network {
+        if value[".type"] != "interface" || value["proto"] != "wireguard" {
+            continue;
+        }
+        let Some(table) = value["ip4table"]
+            .as_str()
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .filter(|table| *table > 0)
+        else {
+            continue;
+        };
+        let enabled = value["disabled"].as_str() != Some("1");
+        let peer_type = format!("wireguard_{id}");
+        let has_peer = network
+            .values()
+            .any(|section| section[".type"].as_str() == Some(peer_type.as_str()));
+        let configs = if has_peer {
+            vec![Group {
+                id_list: vec![Value::String(id.clone())],
+            }]
+        } else {
+            Vec::new()
+        };
+        tunnels.push(Tunnel {
+            id: id.clone(),
+            number: table,
+            enabled,
+            via: Via {
+                kind: "wireguard".into(),
+                configs,
+            },
+        });
+    }
+    tunnels.sort_by(|left, right| {
+        (Some(left.number) != active, left.number, &left.id).cmp(&(
+            Some(right.number) != active,
+            right.number,
+            &right.id,
+        ))
+    });
+    Ok(List {
+        tunnels,
+        default_tunnels: json!(active),
+    })
+}
+
+pub fn openwrt_select_exit(target_table: u32, lan_device: &str) -> Result<()> {
+    let current = openwrt_active_table()?;
+    if current == Some(target_table) {
+        return Ok(());
+    }
+    let priority = OPENWRT_EXIT_PRIORITY.to_string();
+    let target = target_table.to_string();
+    wayline_support::text(
+        "ip",
+        &[
+            "rule", "add", "iif", lan_device, "lookup", &target, "priority", &priority,
+        ],
+        8192,
+        4,
+    )
+    .context("Could not add the OpenWrt exit routing rule.")?;
+    if let Some(previous) = current {
+        let old = previous.to_string();
+        let _ = wayline_support::text(
+            "ip",
+            &[
+                "rule", "del", "iif", lan_device, "lookup", &old, "priority", &priority,
+            ],
+            8192,
+            4,
+        );
+    }
+    ensure!(
+        openwrt_active_table()? == Some(target_table),
+        "Exit routing rule verification failed."
+    );
+    Ok(())
+}
+
+pub fn openwrt_set_tunnel_enabled(section_id: &str, enabled: bool) -> Result<()> {
+    let setting = format!("network.{section_id}.disabled={}", u8::from(!enabled));
+    wayline_support::text("uci", &["set", &setting], 4096, 4)
+        .context("Could not update UCI network configuration.")?;
+    wayline_support::text("uci", &["commit", "network"], 4096, 4)
+        .context("Could not commit UCI network configuration.")?;
+    bus::<Value>("network", "reload", &json!({}))?;
+    let action = if enabled { "up" } else { "down" };
+    let _ = bus::<Value>(
+        &format!("network.interface.{section_id}"),
+        action,
+        &json!({}),
+    );
+    Ok(())
+}
+
+pub fn ensure_cake_qdisc(device: &str) {
+    if platform() != Platform::OpenWrt {
+        return;
+    }
+    if let Ok(existing) = wayline_support::text("tc", &["qdisc", "show", "dev", device], 8192, 2)
+        && existing.contains("qdisc cake")
+    {
+        return;
+    }
+    let _ = wayline_support::text(
+        "tc",
+        &[
+            "qdisc",
+            "replace",
+            "dev",
+            device,
+            "root",
+            "cake",
+            "besteffort",
+            "nat",
+            "wash",
+        ],
+        4096,
+        2,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Level, decide, version};
+    use super::{Level, decide, decide_openwrt, openwrt_release, parse_exit_rule, version};
     use wayline_support::FIRMWARE_CONTRACTS;
 
     #[test]
@@ -315,5 +573,43 @@ mod tests {
         assert!(decide("3.0.0", known).0 == Level::Unsupported);
         assert!(decide("", known).0 == Level::Unsupported);
         assert!(decide("4.9.1", None).0 == Level::Unsupported);
+    }
+
+    #[test]
+    fn openwrt_detection_and_rules() {
+        let release =
+            "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.6'\nDISTRIB_ARCH='aarch64_cortex-a53'\n";
+        assert_eq!(openwrt_release(release).as_deref(), Some("25.12.6"));
+        assert_eq!(
+            openwrt_release("DISTRIB_RELEASE=\"SNAPSHOT\"\n").as_deref(),
+            Some("SNAPSHOT")
+        );
+        assert_eq!(openwrt_release("DISTRIB_ID='OpenWrt'\n"), None);
+
+        assert!(matches!(
+            decide_openwrt("25.12.6", true),
+            (Level::Full, true, _)
+        ));
+        assert!(matches!(
+            decide_openwrt("SNAPSHOT", true),
+            (Level::Full, true, _)
+        ));
+        assert!(matches!(
+            decide_openwrt("23.05.5", true),
+            (Level::Full, false, _)
+        ));
+        assert!(matches!(
+            decide_openwrt("25.12.6", false),
+            (Level::Unsupported, false, _)
+        ));
+
+        let rules = "0:\tfrom all lookup local \n6000:\tfrom all to 172.23.23.0/24 iif br-lan lookup main \n6100:\tfrom all iif br-lan lookup 102 \n32766:\tfrom all lookup main \n";
+        let (table, line) = parse_exit_rule(rules);
+        assert_eq!(table, Some(102));
+        assert!(line.starts_with("6100:"));
+        assert_eq!(
+            parse_exit_rule("0:\tfrom all lookup local\n"),
+            (None, String::new())
+        );
     }
 }

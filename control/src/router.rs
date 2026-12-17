@@ -1,4 +1,4 @@
-use crate::native::{self, List, MAX_TUNNELS};
+use crate::native::{self, List, MAX_TUNNELS, Platform};
 use crate::resolve::Resolved;
 use crate::runtime::SETTINGS;
 use crate::settings::{self, Settings, Target};
@@ -173,14 +173,18 @@ impl Rule {
     }
 }
 
+fn valid_device(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && !matches!(name, "lo" | "." | "..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
 impl Interface {
     fn source(&self) -> Option<Ipv4Addr> {
         let source = self.addresses.first()?.address;
-        (self.up
-            && self.l3_device.len() <= 15
-            && settings::id(&self.l3_device)
-            && settings::ip(source))
-        .then_some(source)
+        (self.up && valid_device(&self.l3_device) && settings::ip(source)).then_some(source)
     }
 
     fn uplink(&self) -> Option<Ipv4Addr> {
@@ -472,17 +476,96 @@ fn direct(uplink: &PathInfo) -> PathInfo {
     }
 }
 
+fn openwrt_peer_label<'a>(network: &'a Map<String, Value>, id: &str) -> Option<&'a str> {
+    let peer_type = format!("wireguard_{id}");
+    network.values().find_map(|section| {
+        (section[".type"].as_str() == Some(peer_type.as_str()))
+            .then(|| section["description"].as_str())
+            .flatten()
+            .filter(|text| {
+                !text.is_empty() && text.len() <= 80 && !text.chars().any(char::is_control)
+            })
+    })
+}
+
+fn openwrt_tunnels(
+    network: &Map<String, Value>,
+    interfaces: &[Interface],
+) -> Result<(Vec<TunnelInfo>, Vec<Found>)> {
+    let mut entries: Vec<(u32, &str, &Value)> = network
+        .iter()
+        .filter_map(|(id, value)| {
+            if value[".type"] != "interface" || value["proto"] != "wireguard" || !settings::id(id) {
+                return None;
+            }
+            let table = value["ip4table"]
+                .as_str()
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .filter(|table| *table > 0)?;
+            Some((table, id.as_str(), value))
+        })
+        .collect();
+    entries.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+    let mut tunnels: Vec<TunnelInfo> = Vec::new();
+    let mut found = Vec::new();
+    for (table, id, value) in entries {
+        let key = format!("vpn:{table}");
+        ensure!(
+            !tunnels.iter().any(|tunnel| tunnel.key == key),
+            "Duplicate native tunnel number."
+        );
+        let enabled = value["disabled"].as_str() != Some("1");
+        let label = openwrt_peer_label(network, id).unwrap_or(id);
+        tunnels.push(TunnelInfo {
+            id: id.to_owned(),
+            key: key.clone(),
+            name: label.to_owned(),
+            enabled,
+        });
+        if !enabled {
+            continue;
+        }
+        if let Some(interface) = interfaces.iter().find(|item| item.name == id)
+            && let Some(source) = interface.source()
+        {
+            found.push(Found {
+                path: PathInfo {
+                    id: id.to_owned(),
+                    key: key.clone(),
+                    name: label.to_owned(),
+                    interface: interface.l3_device.clone(),
+                    source,
+                    mark: 0,
+                    profile: String::new(),
+                    series_prefix: tunnel_prefix(&key),
+                    endpoint: None,
+                    endpoint_reason: String::new(),
+                },
+                wireguard: true,
+            });
+        }
+    }
+    ensure!(tunnels.len() <= MAX_TUNNELS, TOO_MANY);
+    Ok((tunnels, found))
+}
+
 fn discover(endpoints: Endpoints) -> Result<Inventory> {
     let network = uci("network")?;
-    let mut rules = uci("route_policy")?
-        .into_iter()
-        .filter(|(_, value)| value[".type"] == "rule")
-        .map(|(id, value)| Ok((id, Rule::deserialize(value)?)))
-        .collect::<Result<Vec<_>>>()?;
-    rules.sort_by_key(|(_, rule)| rule.index.unwrap_or(u64::MAX));
     let dump = native::bus::<Dump>("network.interface", "dump", &json!({}));
     let interfaces = dump.as_ref().map_or(&[][..], |dump| &dump.interface);
-    let (tunnels, found) = native_tunnels(&network, &rules, interfaces)?;
+    let (rules, (tunnels, found)) = match native::platform() {
+        Platform::Glinet => {
+            let mut rules = uci("route_policy")?
+                .into_iter()
+                .filter(|(_, value)| value[".type"] == "rule")
+                .map(|(id, value)| Ok((id, Rule::deserialize(value)?)))
+                .collect::<Result<Vec<_>>>()?;
+            rules.sort_by_key(|(_, rule)| rule.index.unwrap_or(u64::MAX));
+            let discovered = native_tunnels(&network, &rules, interfaces)?;
+            (rules, discovered)
+        }
+        Platform::OpenWrt => (Vec::new(), openwrt_tunnels(&network, interfaces)?),
+    };
     let (uplinks, wan, wan_reason) = match &dump {
         Ok(_) => {
             let uplinks = uplinks(interfaces);
@@ -562,6 +645,15 @@ fn consistent(tunnel: &native::Tunnel, inventory: &Inventory) -> Result<()> {
         .iter()
         .find(|item| item.id == tunnel.id)
         .context("The VPN tunnel is unavailable.")?;
+    if native::platform() == Platform::OpenWrt {
+        ensure!(
+            tunnel.via.kind == "wireguard"
+                && tunnel.enabled == configured.enabled
+                && configured.key == format!("vpn:{}", tunnel.number),
+            "The native tunnel state differs from its configuration."
+        );
+        return Ok(());
+    }
     let rule = inventory.rule(&tunnel.id)?;
     ensure!(
         matches!(tunnel.via.kind.as_str(), "wireguard" | "openvpn")
@@ -759,8 +851,19 @@ fn measurement(path: &PathInfo, id: String, address: Ipv4Addr) -> Tunnel {
 
 pub fn revision() -> Result<String> {
     let mut data = wayline_support::read(Path::new(SETTINGS), 32_768).unwrap_or_default();
-    for path in ["/etc/config/route_policy", "/etc/config/network"] {
-        data.extend(wayline_support::read(Path::new(path), 131_072)?);
+    match native::platform() {
+        Platform::Glinet => {
+            for path in ["/etc/config/route_policy", "/etc/config/network"] {
+                data.extend(wayline_support::read(Path::new(path), 131_072)?);
+            }
+        }
+        Platform::OpenWrt => {
+            data.extend(wayline_support::read(
+                Path::new("/etc/config/network"),
+                131_072,
+            )?);
+            data.extend(native::active_exit_rule()?.as_bytes());
+        }
     }
     Ok(wayline_support::digest(&data))
 }
@@ -771,6 +874,16 @@ pub fn native_order<'a>(native: &'a List, inventory: &Inventory) -> Result<Vec<&
         "The tunnel group is not eligible."
     );
     unambiguous(native)?;
+    if native::platform() == Platform::OpenWrt {
+        for tunnel in &native.tunnels {
+            consistent(tunnel, inventory)?;
+        }
+        return Ok(native
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.id.as_str())
+            .collect());
+    }
     let mut signature: Option<BTreeMap<&str, &Value>> = None;
     for tunnel in &native.tunnels {
         consistent(tunnel, inventory)?;
@@ -1084,6 +1197,90 @@ mod tests {
 
         settings.sqm_autorate = false;
         assert!(monitor(&settings, &inv, &resolved()?).sqm.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn openwrt_discovers_wireguard_tunnels_with_ip4table() -> Result<()> {
+        let network: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "wg_nuc": {
+                    ".type": "interface",
+                    "proto": "wireguard",
+                    "ip4table": "102"
+                },
+                "wg_nuc_peer": {
+                    ".type": "wireguard_wg_nuc",
+                    "description": "nuc.adi.run - YVR"
+                },
+                "wg_brume3": {
+                    ".type": "interface",
+                    "proto": "wireguard",
+                    "ip4table": "101"
+                },
+                "wg_brume3_peer": {
+                    ".type": "wireguard_wg_brume3",
+                    "description": "Brume 3 - YYZ"
+                },
+                "wg_warp": {
+                    ".type": "interface",
+                    "proto": "wireguard",
+                    "ip4table": "103",
+                    "disabled": "1"
+                },
+                "lan": {
+                    ".type": "interface",
+                    "proto": "static",
+                    "device": "br-lan"
+                }
+            }))?;
+        let interfaces: Vec<super::Interface> = serde_json::from_value(serde_json::json!([
+            {
+                "interface": "wg_brume3",
+                "up": true,
+                "proto": "wireguard",
+                "l3_device": "wg_brume3",
+                "ip4table": 101,
+                "ipv4-address": [{"address": "10.199.28.3"}]
+            },
+            {
+                "interface": "wg_nuc",
+                "up": true,
+                "proto": "wireguard",
+                "l3_device": "wg_nuc",
+                "ip4table": 102,
+                "ipv4-address": [{"address": "10.199.29.2"}]
+            }
+        ]))?;
+        let (tunnels, found) = super::openwrt_tunnels(&network, &interfaces)?;
+        assert_eq!(tunnels.len(), 3);
+        assert_eq!(tunnels[0].id, "wg_brume3");
+        assert_eq!(tunnels[0].key, "vpn:101");
+        assert_eq!(tunnels[0].name, "Brume 3 - YYZ");
+        assert!(tunnels[0].enabled);
+        assert_eq!(tunnels[1].id, "wg_nuc");
+        assert_eq!(tunnels[1].key, "vpn:102");
+        assert_eq!(tunnels[1].name, "nuc.adi.run - YVR");
+        assert!(tunnels[1].enabled);
+        assert_eq!(tunnels[2].id, "wg_warp");
+        assert_eq!(tunnels[2].key, "vpn:103");
+        assert_eq!(tunnels[2].name, "wg_warp");
+        assert!(!tunnels[2].enabled);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].path.mark, 0);
+        assert_eq!(found[0].path.interface, "wg_brume3");
+        assert_eq!(found[0].path.source, Ipv4Addr::new(10, 199, 28, 3));
+        let wwan: super::Interface = serde_json::from_value(serde_json::json!({
+            "interface": "trm_wwan",
+            "up": true,
+            "proto": "dhcp",
+            "l3_device": "phy0.1-sta0",
+            "ipv4-address": [{"address": "192.168.68.52"}],
+            "route": [{"target": "0.0.0.0", "mask": 0}]
+        }))?;
+        let detected = super::uplinks(&[wwan]);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].interface, "phy0.1-sta0");
         Ok(())
     }
 }

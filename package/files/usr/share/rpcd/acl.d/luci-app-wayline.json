@@ -1,0 +1,29 @@
+{
+	"luci-app-wayline": {
+		"description": "Grant access to Wayline VPN monitor and exit selector",
+		"read": {
+			"ubus": {
+				"wayline": [
+					"get_state",
+					"get_history",
+					"get_wifi_history",
+					"get_telemetry_history",
+					"get_diagnostics"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"wayline": [
+					"purge_history",
+					"set_config",
+					"select_tunnel",
+					"set_tunnel_enabled",
+					"check_update",
+					"install_update",
+					"clear_update"
+				]
+			}
+		}
+	}
+}

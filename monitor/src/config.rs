@@ -1,3 +1,4 @@
+use crate::wifi::valid_device;
 use std::error::Error;
 use std::fs::File;
 use std::io::Read;
@@ -66,8 +67,7 @@ pub fn read(path: &Path) -> Result<Config, Box<dyn Error>> {
             || telemetry.interfaces.len() > 32
             || !telemetry.interfaces.iter().all(|counter| {
                 valid_path_id(&counter.id)
-                    && valid_name(&counter.device, 15)
-                    && counter.device != "lo"
+                    && valid_device(&counter.device)
                     && !counter.name.is_empty()
                     && counter.name.len() <= 80
                     && !counter.name.chars().any(char::is_control)
@@ -92,10 +92,8 @@ pub fn read(path: &Path) -> Result<Config, Box<dyn Error>> {
                     && !iface.name.is_empty()
                     && iface.name.len() <= 80
                     && !iface.name.chars().any(char::is_control)
-                    && valid_name(&iface.egress_device, 15)
-                    && iface.egress_device != "lo"
-                    && valid_name(&iface.ingress_device, 15)
-                    && iface.ingress_device != "lo"
+                    && valid_device(&iface.egress_device)
+                    && valid_device(&iface.ingress_device)
                     && seen.insert(iface.id.as_str())
             })
         {
@@ -114,8 +112,7 @@ pub fn read(path: &Path) -> Result<Config, Box<dyn Error>> {
         if tunnel.target.is_some_and(|ip| !valid_ip(ip))
             || (!tunnel.path_id.is_empty() && !valid_path_id(&tunnel.path_id))
             || !valid_name(&tunnel.id, 64)
-            || !valid_name(&tunnel.interface, 15)
-            || tunnel.interface == "lo"
+            || !valid_device(&tunnel.interface)
             || tunnel.name.is_empty()
             || tunnel.name.len() > 80
             || tunnel.name.chars().any(char::is_control)

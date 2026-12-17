@@ -18,6 +18,16 @@ const FILES: [&str; 6] = [
     "/usr/sbin/waylined",
 ];
 
+const OPENWRT_FILES: [&str; 7] = [
+    "/www/views/wayline/openwrt.js",
+    "/www/luci-static/resources/view/wayline/index.js",
+    "/usr/share/luci/menu.d/luci-app-wayline.json",
+    "/usr/share/rpcd/acl.d/luci-app-wayline.json",
+    "/usr/libexec/rpcd/wayline",
+    "/etc/wayline/release.pub",
+    "/usr/sbin/waylined",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -83,7 +93,11 @@ fn chunks(path: &str) -> usize {
 }
 
 fn installed(report: &mut Report) {
-    for path in FILES {
+    let files: &[&str] = match native::platform() {
+        native::Platform::Glinet => &FILES,
+        native::Platform::OpenWrt => &OPENWRT_FILES,
+    };
+    for path in files {
         report.show(Path::new(path).exists(), path, &size(path));
     }
     let chunks = chunks("/www/views/wayline");

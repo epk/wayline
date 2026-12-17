@@ -20,6 +20,14 @@ const RECENT: usize = 8;
 const MAX_RECENT_LOSS: usize = 2;
 const STALE: &str = "State changed. Refresh first.";
 const SCOPE: &str = "Equivalent native traffic rules";
+const OPENWRT_SCOPE: &str = "OpenWrt WireGuard routing tables (priority 6100)";
+
+fn scope() -> &'static str {
+    match native::platform() {
+        native::Platform::Glinet => SCOPE,
+        native::Platform::OpenWrt => OPENWRT_SCOPE,
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -599,7 +607,7 @@ fn unsupported(compat: native::Compat) -> State {
         },
         egress: egress::Cache::default(),
         revision: String::new(),
-        scope: SCOPE,
+        scope: scope(),
         capabilities: Capabilities {
             configure: false,
             select: false,
@@ -685,7 +693,7 @@ pub fn state() -> Result<State> {
             paused: auto_paused,
         },
         revision,
-        scope: SCOPE,
+        scope: scope(),
         capabilities: Capabilities {
             configure: compat.level >= native::Level::Monitoring,
             select: compatible,
@@ -833,13 +841,23 @@ pub fn set_tunnel_enabled(request: &SetEnabled) -> Result<Value> {
                 runtime::store(SETTINGS, &config)?;
             }
             auto::Record::touch(auto::Attention::Preserve)?;
-            let reply =
-                native::call::<Value>("set_tunnel", &json!({"tunnel_id":number,"enabled":enabled}))
+            match native::platform() {
+                native::Platform::Glinet => {
+                    let reply = native::call::<Value>(
+                        "set_tunnel",
+                        &json!({"tunnel_id":number,"enabled":enabled}),
+                    )
                     .context(UNKNOWN)?;
-            if let Some(message) = native::refusal(&reply) {
-                anyhow::bail!(message);
+                    if let Some(message) = native::refusal(&reply) {
+                        anyhow::bail!(message);
+                    }
+                    thread::sleep(Duration::from_secs(5));
+                }
+                native::Platform::OpenWrt => {
+                    native::openwrt_set_tunnel_enabled(&request.section_id, enabled)?;
+                    thread::sleep(Duration::from_secs(1));
+                }
             }
-            thread::sleep(Duration::from_secs(5));
             let after = native::List::read().context(UNKNOWN)?;
             let actual = after
                 .tunnels
@@ -910,6 +928,42 @@ pub fn apply(id: &str, expected_revision: &str, selection: Selection) -> Result<
     );
     if selection == Selection::Manual {
         auto::Record::touch(auto::Attention::Preserve)?;
+    }
+    if native::platform() == native::Platform::OpenWrt {
+        let target_table = list.tunnels[index].number;
+        let lan_device = native::bus::<serde_json::Map<String, Value>>(
+            "uci",
+            "get",
+            &json!({"config":"network"}),
+        )
+        .ok()
+        .and_then(|mut map| match map.remove("values") {
+            Some(Value::Object(values)) => Some(values),
+            _ => None,
+        })
+        .map_or_else(
+            || "br-lan".to_owned(),
+            |network| native::openwrt_lan_device(&network),
+        );
+        native::openwrt_select_exit(target_table, &lan_device)?;
+        let after = native::List::read().context("Selection outcome is unknown. Refresh first.")?;
+        ensure!(
+            after.tunnels.first().map(|tunnel| tunnel.number) == Some(target_table),
+            "Selection changed concurrently. Refresh first."
+        );
+        ensure!(
+            list.tunnels.iter().all(|before| {
+                after
+                    .tunnels
+                    .iter()
+                    .any(|after| before.number == after.number && before.enabled == after.enabled)
+            }),
+            "The VPN state changed concurrently. Refresh first."
+        );
+        router::forget();
+        let auto_pending =
+            selection == Selection::Manual && auto::Record::touch(auto::Attention::Clear).is_err();
+        return Ok(json!({"applied":true,"response_lost":false,"auto_pending":auto_pending}));
     }
     let response = native::call::<Value>("order_tunnel", &json!({"id_list":desired}));
     if let Some(message) = response.as_ref().ok().and_then(native::refusal) {

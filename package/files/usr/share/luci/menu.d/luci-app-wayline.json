@@ -1,0 +1,13 @@
+{
+	"admin/wayline": {
+		"title": "Wayline",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "wayline/index"
+		},
+		"depends": {
+			"acl": [ "luci-app-wayline" ]
+		}
+	}
+}

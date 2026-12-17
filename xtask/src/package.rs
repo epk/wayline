@@ -11,8 +11,8 @@ use walkdir::WalkDir;
 use xshell::{Shell, cmd};
 
 const ARCHITECTURE: &str = "aarch64_cortex-a53";
-const DEPENDS: &str = "libc rpcd lua lua-cjson curl ca-bundle usign";
-const DESCRIPTION: &str = "VPN latency measurements and a native GL.iNet UI.";
+const DEPENDS: &str = "libc rpcd curl ca-bundle usign";
+const DESCRIPTION: &str = "VPN latency measurements and a native GL.iNet / OpenWrt LuCI UI.";
 
 pub fn artifact(version: &str, format: &str) -> String {
     format!("wayline_{version}_{ARCHITECTURE}.{format}")
@@ -78,7 +78,7 @@ fn archive(root: &Path) -> Result<Vec<u8>> {
             let executable = matches!(
                 item.file_name().to_str(),
                 Some("waylined" | "wayline-ctl" | "postinst" | "prerm" | "95-wayline")
-            );
+            ) || relative == Path::new("usr/libexec/rpcd/wayline");
             let mode = if executable { 0o755 } else { 0o644 };
             let mut data = header(mode, item.metadata()?.len());
             builder.append_data(&mut data, relative, fs::File::open(item.path())?)?;
@@ -200,6 +200,11 @@ pub fn build(version: &str) -> Result<()> {
         gzip.finish()?,
     )?;
     install_chunks(Path::new("ui/views/wayline"), &views.join("wayline"))?;
+    let openwrt_loader = fs::read("ui/dist/wayline-openwrt.js")?;
+    fs::write(views.join("wayline/openwrt.js"), &openwrt_loader)?;
+    let mut openwrt_gzip = GzEncoder::new(Vec::new(), Compression::best());
+    openwrt_gzip.write_all(&openwrt_loader)?;
+    fs::write(views.join("wayline/openwrt.js.gz"), openwrt_gzip.finish()?)?;
     let metadata = root.join("usr/share/wayline");
     fs::create_dir_all(&metadata)?;
     fs::write(metadata.join("version"), format!("{version}\n"))?;
