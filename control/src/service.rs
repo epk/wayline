@@ -89,8 +89,19 @@ pub fn reconcile() -> Result<()> {
     runtime::locked("reconcile", reconcile_inner)
 }
 
+fn rpc_registered() -> bool {
+    native::bus::<Value>("service", "list", &json!({"name":"wayline-rpc"}))
+        .is_ok_and(|list| !list["wayline-rpc"].is_null())
+}
+
 fn delete_rpc() {
     let _ = native::bus::<Value>("service", "delete", &json!({"name":"wayline-rpc"}));
+    for _ in 0..40 {
+        if !rpc_registered() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn ensure_rpc() {
@@ -284,6 +295,7 @@ pub fn lifecycle(lifecycle: Lifecycle) -> Result<()> {
 }
 
 pub fn tick() -> Result<()> {
+    ensure_rpc();
     runtime::locked("tick", || {
         let routine = routine();
         let config = Settings::read().unwrap_or_default();
