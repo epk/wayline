@@ -31,6 +31,11 @@ pub trait Host {
     fn read(&mut self, path: &str) -> Option<String>;
     fn zones(&mut self) -> Vec<String>;
     fn wireguard(&mut self) -> Option<String>;
+
+    fn wireguard_handshakes(&mut self, devices: &[&str]) -> Option<BTreeMap<String, Handshake>> {
+        let _ = devices;
+        self.wireguard().as_deref().map(handshakes)
+    }
 }
 
 pub struct Proc;
@@ -64,6 +69,30 @@ impl Host for Proc {
             wayline_support::output("wg", &["show", "all", "dump"], 256 * 1024, 2).ok()?,
         )
         .ok()
+    }
+
+    fn wireguard_handshakes(&mut self, devices: &[&str]) -> Option<BTreeMap<String, Handshake>> {
+        let mut found = BTreeMap::new();
+        let mut any_ok = false;
+        for &device in devices {
+            if let Ok(peer) = wayline_support::netlink::wireguard_peer(device) {
+                any_ok = true;
+                if peer.last_handshake.is_some() || peer.endpoint.is_some() {
+                    found.insert(
+                        device.to_owned(),
+                        Handshake {
+                            latest: peer.last_handshake,
+                            endpoint: peer.endpoint.map(|addr| addr.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+        if any_ok {
+            Some(found)
+        } else {
+            self.wireguard().as_deref().map(handshakes)
+        }
     }
 }
 
@@ -216,8 +245,13 @@ impl<H: Host> Sampler<H> {
                 Some(Counters { values })
             })
             .collect();
-        let wireguard = self.counters.iter().any(|counter| counter.kind == "tunnel")
-            && self.ticks.is_multiple_of(WIREGUARD_EVERY);
+        let tunnel_devices: Vec<&str> = self
+            .counters
+            .iter()
+            .filter(|counter| counter.kind == "tunnel")
+            .map(|counter| counter.device.as_str())
+            .collect();
+        let wireguard = !tunnel_devices.is_empty() && self.ticks.is_multiple_of(WIREGUARD_EVERY);
         self.ticks = self.ticks.wrapping_add(1);
         Observation {
             cpu: host.read("/proc/stat").as_deref().and_then(cpu),
@@ -233,7 +267,7 @@ impl<H: Host> Sampler<H> {
                 .and_then(|text| text.split(['.', ' ']).next()?.parse().ok()),
             links,
             handshakes: wireguard
-                .then(|| host.wireguard().as_deref().map(handshakes))
+                .then(|| host.wireguard_handshakes(&tunnel_devices))
                 .flatten(),
         }
     }

@@ -1,4 +1,3 @@
-use crate::netlink;
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -7,7 +6,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
-use wayline_support::FIRMWARE_CONTRACTS;
+use wayline_support::{FIRMWARE_CONTRACTS, netlink};
 
 pub const MAX_TUNNELS: usize = 8;
 pub const OPENWRT_EXIT_PRIORITY: u32 = 6100;
@@ -303,6 +302,10 @@ pub fn supported() -> bool {
 }
 
 pub fn bus<T: DeserializeOwned>(object: &str, method: &str, params: &Value) -> Result<T> {
+    if let Ok(reply) = crate::ubus::call(object, method, params, std::time::Duration::from_secs(3))
+    {
+        return Ok(reply);
+    }
     let encoded = serde_json::to_string(params)?;
     let reply = wayline_support::text(
         "ubus",
@@ -528,7 +531,11 @@ pub fn ensure_cake_qdisc(device: &str, ingress: &str) {
         return;
     }
     let has_egress = wayline_support::text("tc", &["qdisc", "show", "dev", device], 8192, 2)
-        .is_ok_and(|existing| existing.contains("qdisc cake"));
+        .is_ok_and(|existing| {
+            existing.contains("qdisc cake")
+                && existing.contains("overhead 80")
+                && existing.contains("rtt 150")
+        });
     if !has_egress {
         let _ = wayline_support::text(
             "tc",
@@ -543,13 +550,21 @@ pub fn ensure_cake_qdisc(device: &str, ingress: &str) {
                 "nat",
                 "wash",
                 "ack-filter",
+                "overhead",
+                "80",
+                "rtt",
+                "150ms",
             ],
             4096,
             2,
         );
     }
     let has_ingress = wayline_support::text("tc", &["qdisc", "show", "dev", ingress], 8192, 2)
-        .is_ok_and(|existing| existing.contains("qdisc cake"));
+        .is_ok_and(|existing| {
+            existing.contains("qdisc cake")
+                && existing.contains("overhead 80")
+                && existing.contains("rtt 150")
+        });
     if !has_ingress {
         if wayline_support::text("ip", &["link", "show", ingress], 4096, 2).is_err()
             && wayline_support::text(
@@ -576,6 +591,10 @@ pub fn ensure_cake_qdisc(device: &str, ingress: &str) {
                 "ingress",
                 "nat",
                 "wash",
+                "overhead",
+                "80",
+                "rtt",
+                "150ms",
             ],
             4096,
             2,

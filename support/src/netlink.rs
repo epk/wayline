@@ -1,5 +1,10 @@
-use netlink_packet_core::{NLM_F_REQUEST, NetlinkBuffer, NlaBuffer, NlasIterator};
-use std::net::Ipv4Addr;
+#[cfg(target_os = "linux")]
+use netlink_packet_core::{NLM_F_REQUEST, NlaBuffer};
+#[cfg(any(target_os = "linux", test))]
+use netlink_packet_core::{NetlinkBuffer, NlasIterator};
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(any(target_os = "linux", test))]
+use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 #[cfg(target_os = "linux")]
 use anyhow::{Context, Result, bail};
@@ -12,19 +17,29 @@ use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", test))]
 const NLMSG_HEADER_LEN: usize = 16;
+#[cfg(any(target_os = "linux", test))]
 const NLMSG_ERROR: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
 const NLMSG_DONE: u16 = 3;
+#[cfg(any(target_os = "linux", test))]
 const RTM_NEWRULE: u16 = 32;
 #[cfg(target_os = "linux")]
 const RTM_GETRULE: u16 = 34;
 #[cfg(target_os = "linux")]
 const NLM_F_DUMP: u16 = 0x300;
+#[cfg(any(target_os = "linux", test))]
 const FIB_RULE_HDR_LEN: usize = 12;
+#[cfg(any(target_os = "linux", test))]
 const AF_INET: u8 = 2;
+#[cfg(any(target_os = "linux", test))]
 const AF_INET6: u16 = 10;
+#[cfg(any(target_os = "linux", test))]
 const FRA_IIFNAME: u16 = 3;
+#[cfg(any(target_os = "linux", test))]
 const FRA_PRIORITY: u16 = 6;
+#[cfg(any(target_os = "linux", test))]
 const FRA_TABLE: u16 = 15;
 
 #[cfg(target_os = "linux")]
@@ -41,11 +56,16 @@ const GENL_HDR_LEN: usize = 4;
 const WG_CMD_GET_DEVICE: u8 = 0;
 #[cfg(target_os = "linux")]
 const WGDEVICE_A_IFNAME: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
 const WGDEVICE_A_PEERS: u16 = 8;
+#[cfg(any(target_os = "linux", test))]
 const WGPEER_A_ENDPOINT: u16 = 4;
+#[cfg(any(target_os = "linux", test))]
+const WGPEER_A_LAST_HANDSHAKE_TIME: u16 = 6;
 #[cfg(target_os = "linux")]
 const MAX_READS: usize = 128;
 
+#[cfg(any(target_os = "linux", test))]
 const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
@@ -63,6 +83,36 @@ pub enum PeerEndpoint {
     V6,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WgPeer {
+    pub endpoint: Option<SocketAddr>,
+    pub last_handshake: Option<u64>,
+}
+
+impl WgPeer {
+    #[must_use]
+    pub const fn endpoint_kind(&self) -> PeerEndpoint {
+        match self.endpoint {
+            Some(SocketAddr::V4(address)) => PeerEndpoint::V4(*address.ip()),
+            Some(SocketAddr::V6(_)) => PeerEndpoint::V6,
+            None => PeerEndpoint::None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn merge(&mut self, other: Self) {
+        if other.last_handshake > self.last_handshake {
+            self.last_handshake = other.last_handshake;
+            if other.endpoint.is_some() {
+                self.endpoint = other.endpoint;
+            }
+        } else if self.endpoint.is_none() {
+            self.endpoint = other.endpoint;
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DumpStep<T> {
     Continue,
@@ -96,6 +146,7 @@ fn write_nla(buf: &mut [u8], kind: u16, value: &[u8]) -> Result<usize> {
     Ok(aligned)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_fib_rule(payload: &[u8], target_priority: u32) -> Option<ExitRule> {
     let (head, attrs) = payload.split_at_checked(FIB_RULE_HDR_LEN)?;
     if head[0] != AF_INET {
@@ -136,6 +187,7 @@ fn parse_fib_rule(payload: &[u8], target_priority: u32) -> Option<ExitRule> {
     (priority == Some(target_priority) && table > 0).then_some(ExitRule { table, iif })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn decode_rule_dump(data: &[u8], target_priority: u32, sequence: u32) -> DumpStep<ExitRule> {
     let mut offset = 0;
     while offset + NLMSG_HEADER_LEN <= data.len() {
@@ -194,31 +246,58 @@ pub fn exit_rule(_priority: u32) -> anyhow::Result<Option<ExitRule>> {
     anyhow::bail!("Netlink requires Linux.")
 }
 
-fn parse_wg_endpoint(payload: &[u8]) -> PeerEndpoint {
+#[cfg(any(target_os = "linux", test))]
+fn parse_sockaddr(raw: &[u8]) -> Option<SocketAddr> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    if family == u16::from(AF_INET) && raw.len() >= 8 {
+        let ip = Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]);
+        return Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+    }
+    if family == AF_INET6 && raw.len() >= 24 {
+        let mut octets = [0_u8; 16];
+        octets.copy_from_slice(&raw[8..24]);
+        return Some(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(octets),
+            port,
+            0,
+            0,
+        )));
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_wg_peer(payload: &[u8]) -> WgPeer {
+    let mut best = WgPeer::default();
     for attr in NlasIterator::new(payload).flatten() {
         if attr.kind() != WGDEVICE_A_PEERS {
             continue;
         }
         for peer in NlasIterator::new(attr.value()).flatten() {
+            let mut item = WgPeer::default();
             for field in NlasIterator::new(peer.value()).flatten() {
-                if field.kind() != WGPEER_A_ENDPOINT {
-                    continue;
-                }
-                let raw = field.value();
-                if raw.len() < 2 {
-                    continue;
-                }
-                let family = u16::from_ne_bytes([raw[0], raw[1]]);
-                if family == u16::from(AF_INET) && raw.len() >= 8 {
-                    return PeerEndpoint::V4(Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]));
-                }
-                if family == AF_INET6 {
-                    return PeerEndpoint::V6;
+                match field.kind() {
+                    WGPEER_A_ENDPOINT => {
+                        item.endpoint = parse_sockaddr(field.value());
+                    }
+                    WGPEER_A_LAST_HANDSHAKE_TIME if field.value().len() >= 8 => {
+                        let raw = field.value();
+                        let seconds = i64::from_ne_bytes([
+                            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                        ]);
+                        item.last_handshake = u64::try_from(seconds).ok().filter(|v| *v > 0);
+                    }
+                    _ => {}
                 }
             }
+            best.merge(item);
         }
     }
-    PeerEndpoint::None
+    best
 }
 
 #[cfg(target_os = "linux")]
@@ -268,7 +347,7 @@ fn wg_family_id(socket: &Socket) -> Result<u16> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn wireguard_endpoint(device: &str) -> Result<PeerEndpoint> {
+pub fn wireguard_peer(device: &str) -> Result<WgPeer> {
     let socket = open_netlink(16)?;
     let family = wg_family_id(&socket)?;
     let mut ifname = device.as_bytes().to_vec();
@@ -292,7 +371,7 @@ pub fn wireguard_endpoint(device: &str) -> Result<PeerEndpoint> {
         bail!("Incomplete WireGuard netlink query.");
     }
     let mut buffer = [0_u8; 8192];
-    let mut found = PeerEndpoint::None;
+    let mut found = WgPeer::default();
     for _ in 0..MAX_READS {
         let size = (&socket).read(&mut buffer)?;
         let mut offset = 0;
@@ -310,10 +389,7 @@ pub fn wireguard_endpoint(device: &str) -> Result<PeerEndpoint> {
                     NLMSG_ERROR => bail!("WireGuard netlink query failed."),
                     kind if kind == family => {
                         if let Some((_, attrs)) = message.payload().split_at_checked(GENL_HDR_LEN) {
-                            let endpoint = parse_wg_endpoint(attrs);
-                            if endpoint != PeerEndpoint::None {
-                                found = endpoint;
-                            }
+                            found.merge(parse_wg_peer(attrs));
                         }
                     }
                     _ => {}
@@ -326,8 +402,12 @@ pub fn wireguard_endpoint(device: &str) -> Result<PeerEndpoint> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn wireguard_endpoint(_device: &str) -> anyhow::Result<PeerEndpoint> {
+pub fn wireguard_peer(_device: &str) -> anyhow::Result<WgPeer> {
     anyhow::bail!("Netlink requires Linux.")
+}
+
+pub fn wireguard_endpoint(device: &str) -> anyhow::Result<PeerEndpoint> {
+    Ok(wireguard_peer(device)?.endpoint_kind())
 }
 
 #[cfg(test)]
@@ -335,10 +415,10 @@ mod tests {
     use super::{
         AF_INET, AF_INET6, DumpStep, ExitRule, FIB_RULE_HDR_LEN, FRA_IIFNAME, FRA_PRIORITY,
         FRA_TABLE, NLMSG_HEADER_LEN, PeerEndpoint, RTM_NEWRULE, WGDEVICE_A_PEERS,
-        WGPEER_A_ENDPOINT, align4, decode_rule_dump, parse_wg_endpoint,
+        WGPEER_A_ENDPOINT, WGPEER_A_LAST_HANDSHAKE_TIME, align4, decode_rule_dump, parse_wg_peer,
     };
     use netlink_packet_core::{NetlinkBuffer, NlaBuffer};
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     fn pack_nla(kind: u16, value: &[u8]) -> Vec<u8> {
         let total = 4 + value.len();
@@ -375,21 +455,36 @@ mod tests {
     }
 
     #[test]
-    fn decodes_wireguard_v4_and_v6_endpoints() {
+    fn decodes_wireguard_v4_v6_and_handshake() {
         let mut sin = [0_u8; 16];
         sin[0..2].copy_from_slice(&u16::from(AF_INET).to_ne_bytes());
+        sin[2..4].copy_from_slice(&51820_u16.to_be_bytes());
         sin[4..8].copy_from_slice(&[174, 95, 6, 211]);
-        let peer = pack_nla(0, &pack_nla(WGPEER_A_ENDPOINT, &sin));
+        let mut ts = [0_u8; 16];
+        ts[0..8].copy_from_slice(&1_797_475_000_i64.to_ne_bytes());
+        let mut peer_attrs = pack_nla(WGPEER_A_ENDPOINT, &sin);
+        peer_attrs.extend(pack_nla(WGPEER_A_LAST_HANDSHAKE_TIME, &ts));
+        let peer = pack_nla(0, &peer_attrs);
         let attrs = pack_nla(WGDEVICE_A_PEERS, &peer);
+        let parsed = parse_wg_peer(&attrs);
         assert_eq!(
-            parse_wg_endpoint(&attrs),
+            parsed.endpoint_kind(),
             PeerEndpoint::V4(Ipv4Addr::new(174, 95, 6, 211))
         );
+        assert_eq!(
+            parsed.endpoint,
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(174, 95, 6, 211),
+                51820
+            )))
+        );
+        assert_eq!(parsed.last_handshake, Some(1_797_475_000));
 
         let mut sin6 = [0_u8; 28];
         sin6[0..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+        sin6[2..4].copy_from_slice(&2408_u16.to_be_bytes());
         let peer6 = pack_nla(0, &pack_nla(WGPEER_A_ENDPOINT, &sin6));
         let attrs6 = pack_nla(WGDEVICE_A_PEERS, &peer6);
-        assert_eq!(parse_wg_endpoint(&attrs6), PeerEndpoint::V6);
+        assert_eq!(parse_wg_peer(&attrs6).endpoint_kind(), PeerEndpoint::V6);
     }
 }

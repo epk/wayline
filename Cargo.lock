@@ -1085,14 +1085,13 @@ dependencies = [
 
 [[package]]
 name = "wayline-control"
-version = "0.1.0-alpha.32"
+version = "0.1.0-alpha.33"
 dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "bytes",
- "netlink-packet-core",
  "parquet",
  "rustix",
  "semver",
@@ -1116,14 +1115,16 @@ name = "wayline-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "netlink-packet-core",
  "rustix",
  "sha2",
+ "socket2",
  "tempfile",
 ]
 
 [[package]]
 name = "waylined"
-version = "0.1.0-alpha.32"
+version = "0.1.0-alpha.33"
 dependencies = [
  "netlink-packet-core",
  "pnet_packet",

@@ -13,7 +13,6 @@ mod history;
 mod identity;
 mod journal;
 mod native;
-mod netlink;
 mod resolve;
 mod router;
 mod runtime;
@@ -21,6 +20,7 @@ mod service;
 mod settings;
 mod sqm;
 mod telemetry;
+mod ubus;
 mod update;
 mod wifi;
 
@@ -86,29 +86,38 @@ fn run() -> Result<Value> {
     dispatch(&method, &raw)
 }
 
+const RPCD_METHODS: [(&str, bool); 12] = [
+    ("get_state", false),
+    ("get_history", true),
+    ("get_wifi_history", true),
+    ("get_telemetry_history", true),
+    ("get_diagnostics", false),
+    ("purge_history", true),
+    ("set_config", true),
+    ("select_tunnel", true),
+    ("set_tunnel_enabled", true),
+    ("check_update", false),
+    ("install_update", false),
+    ("clear_update", false),
+];
+
 fn rpcd_list() -> Value {
-    json!({
-        "get_state": {},
-        "get_history": {"payload": "str"},
-        "get_wifi_history": {"payload": "str"},
-        "get_telemetry_history": {"payload": "str"},
-        "get_diagnostics": {},
-        "purge_history": {"payload": "str"},
-        "set_config": {"payload": "str"},
-        "select_tunnel": {"payload": "str"},
-        "set_tunnel_enabled": {"payload": "str"},
-        "check_update": {},
-        "install_update": {},
-        "clear_update": {}
-    })
+    let mut map = serde_json::Map::new();
+    for (name, has_payload) in RPCD_METHODS {
+        map.insert(
+            name.to_owned(),
+            if has_payload {
+                json!({"payload": "str"})
+            } else {
+                json!({})
+            },
+        );
+    }
+    Value::Object(map)
 }
 
-fn rpcd_unwrap(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "{}".into();
-    }
-    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) {
+fn rpcd_unwrap_value(value: Value) -> String {
+    if let Value::Object(mut map) = value {
         if let Some(Value::String(payload)) = map.get("payload") {
             return payload.clone();
         }
@@ -117,7 +126,36 @@ fn rpcd_unwrap(raw: &str) -> String {
             return cleaned;
         }
     }
+    "{}".into()
+}
+
+fn rpcd_unwrap(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".into();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return rpcd_unwrap_value(value);
+    }
     trimmed.to_owned()
+}
+
+fn serve_ubus() -> Result<()> {
+    ubus::serve("wayline", &RPCD_METHODS, |method, params| {
+        router::forget();
+        let result = (|| -> Result<Value> {
+            ensure!(
+                RPCD_METHODS.iter().any(|(name, _)| *name == method),
+                "Unknown RPC method {method}."
+            );
+            let payload = rpcd_unwrap_value(params);
+            dispatch(method, &payload)
+        })();
+        match result {
+            Ok(value) => json!({"ok":true,"result":value}),
+            Err(error) => json!({"ok":false,"error":error.to_string()}),
+        }
+    })
 }
 
 fn rpcd(action: Option<&str>, method: Option<&str>) -> Option<Result<bool>> {
@@ -190,6 +228,7 @@ fn human(command: &str, option: Option<&str>) -> Option<Result<bool>> {
             Some(Ok(true))
         }
         ("doctor", None) => Some(Ok(doctor::run())),
+        ("serve", None) => Some(privileged().and_then(|()| serve_ubus()).map(|()| true)),
         ("update-job", None) => Some(privileged().and_then(|()| update::job()).map(|()| true)),
         ("update", None | Some("--check")) => Some(
             privileged()

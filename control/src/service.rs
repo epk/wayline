@@ -89,7 +89,29 @@ pub fn reconcile() -> Result<()> {
     runtime::locked("reconcile", reconcile_inner)
 }
 
+fn delete_rpc() {
+    let _ = native::bus::<Value>("service", "delete", &json!({"name":"wayline-rpc"}));
+}
+
+fn ensure_rpc() {
+    if native::platform() != native::Platform::OpenWrt {
+        return;
+    }
+    let running = native::bus::<Value>("service", "list", &json!({"name":"wayline-rpc"}))
+        .is_ok_and(|list| list["wayline-rpc"]["instances"]["rpc"]["running"] == Value::Bool(true));
+    if !running {
+        let _ = native::bus::<Value>(
+            "service",
+            "set",
+            &json!({"name":"wayline-rpc","instances":{"rpc":{
+            "command":["/usr/sbin/wayline-ctl","serve"],
+            "respawn":["3600","5","3"],"limits":{"core":"0","nofile":"256 256"},"stderr":true}}}),
+        );
+    }
+}
+
 fn reconcile_inner() -> Result<()> {
+    ensure_rpc();
     let config = Settings::read()?;
     let inventory = (config.monitoring() && native::supported())
         .then(router::inventory)
@@ -237,6 +259,7 @@ pub fn lifecycle(lifecycle: Lifecycle) -> Result<()> {
     } else {
         let _ = fs::remove_file(startup);
         let _ = delete();
+        delete_rpc();
     }
     schedule(cron, lifecycle)?;
     let _ = wayline_support::text("/etc/init.d/cron", &["reload"], 8192, 10);
@@ -254,6 +277,7 @@ pub fn lifecycle(lifecycle: Lifecycle) -> Result<()> {
     }
     if lifecycle == Lifecycle::Enable {
         let _ = delete();
+        delete_rpc();
         runtime::writing("reconcile", reconcile_inner)?;
     }
     Ok(())

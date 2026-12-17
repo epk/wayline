@@ -14,7 +14,8 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnPath, Type};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -25,7 +26,10 @@ const MEMORY_CAP: u64 = 8 * 1024 * 1024;
 const FLASH_CAP: u64 = 96 * 1024 * 1024;
 const CHUNK_LIMIT: usize = 16 * 1024 * 1024;
 const EXTENSION: &str = "parquet";
+const WAL_EXTENSION: &str = ".wal";
+const WAL_COMPACT_BYTES: u64 = 16 * 1024;
 const ZSTD_LEVEL: i32 = 3;
+const ZSTD_LEVEL_FAST: i32 = 1;
 const ROLLUP_EVERY: u64 = 3_600;
 const DAMAGED: &str = "A history chunk was damaged and was reset.";
 const BROKEN: &str = ".broken";
@@ -129,6 +133,106 @@ fn chunk_path(dir: &Path, start: u64, step: u64) -> PathBuf {
     dir.join(format!("{}.{EXTENSION}", stamp(start * step)))
 }
 
+fn wal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(WAL_EXTENSION);
+    PathBuf::from(name)
+}
+
+fn remove_wal(path: &Path) {
+    let _ = fs::remove_file(wal_path(path));
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WalRecord<'a> {
+    s: std::borrow::Cow<'a, str>,
+    p: u64,
+    r: Row,
+}
+
+fn encode_wal(rows: &Chunk) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(rows.len() * 64);
+    for ((series, period), row) in rows {
+        serde_json::to_writer(
+            &mut out,
+            &WalRecord {
+                s: std::borrow::Cow::Borrowed(series),
+                p: *period,
+                r: row.clone(),
+            },
+        )?;
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn append_wal(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(wal_path(path))?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn overlay_wal_chunk(path: &Path, width: usize, range: Option<(u64, u64)>, chunk: &mut Chunk) {
+    let wal = wal_path(path);
+    let Ok(bytes) = wayline_support::read(&wal, CHUNK_LIMIT) else {
+        return;
+    };
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(mut record) = serde_json::from_slice::<WalRecord<'_>>(line) else {
+            continue;
+        };
+        record.r.resize(width, None);
+        if range.is_none_or(|(first, last)| (first..=last).contains(&record.p)) {
+            chunk
+                .entry((record.s.into_owned(), record.p))
+                .or_insert(record.r);
+        }
+    }
+}
+
+fn overlay_wal_series(path: &Path, width: usize, range: Option<(u64, u64)>, found: &mut Series) {
+    let wal = wal_path(path);
+    let Ok(bytes) = wayline_support::read(&wal, CHUNK_LIMIT) else {
+        return;
+    };
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(mut record) = serde_json::from_slice::<WalRecord<'_>>(line) else {
+            continue;
+        };
+        record.r.resize(width, None);
+        if range.is_none_or(|(first, last)| (first..=last).contains(&record.p)) {
+            found
+                .entry(record.s.into_owned())
+                .or_default()
+                .entry(record.p)
+                .or_insert(record.r);
+        }
+    }
+}
+
+fn wal_latest(path: &Path) -> Option<u64> {
+    let bytes = wayline_support::read(&wal_path(path), CHUNK_LIMIT).ok()?;
+    let mut best: Option<u64> = None;
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice::<WalRecord<'_>>(line) {
+            best = Some(best.map_or(record.p, |current| current.max(record.p)));
+        }
+    }
+    best
+}
+
 fn schema(kind: &Kind) -> Result<Arc<Type>> {
     let fields = kind
         .fields
@@ -169,8 +273,13 @@ fn properties(kind: &Kind, tier: &Tier) -> Result<Arc<WriterProperties>> {
         ("wayline.step_seconds", tier.step.to_string()),
         ("wayline.span_seconds", (tier.span * tier.step).to_string()),
     ];
+    let level = if tier.step == BUCKET_SECONDS {
+        ZSTD_LEVEL_FAST
+    } else {
+        ZSTD_LEVEL
+    };
     let mut builder = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL)?))
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(level)?))
         .set_created_by("wayline".into())
         .set_key_value_metadata(Some(metadata(kind.name, &columns, extra)));
     for name in std::iter::once("ts").chain(kind.fields.iter().map(|field| field.name)) {
@@ -404,6 +513,81 @@ pub fn set_aside(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn decode_into_series(
+    kind: &Kind,
+    step: u64,
+    bytes: Vec<u8>,
+    range: Option<(u64, u64)>,
+    target: &mut Series,
+) -> Result<()> {
+    let reader = SerializedFileReader::new(Bytes::from(bytes))?;
+    let names: Vec<String> = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .map(|column| column.name().to_owned())
+        .collect();
+    let position = |name: &str| names.iter().position(|found| found == name);
+    let series_at = position("series").context("The history chunk has no series column.")?;
+    let time_at = position("ts").context("The history chunk has no ts column.")?;
+    let fields: Vec<Option<usize>> = kind
+        .fields
+        .iter()
+        .map(|field| position(field.name))
+        .collect();
+    let divisor = step * 1_000;
+    for index in 0..reader.num_row_groups() {
+        let group = reader.get_row_group(index)?;
+        let rows = usize::try_from(group.metadata().num_rows())?;
+        let times = timestamps(group.get_column_reader(time_at)?, rows)?;
+        let mut selected = Vec::with_capacity(rows);
+        for (row, at) in times.into_iter().enumerate() {
+            let at = u64::try_from(at)?;
+            ensure!(
+                at % divisor == 0,
+                "The history chunk has a time off its step."
+            );
+            let period = at / divisor;
+            if range.is_none_or(|(first, last)| (first..=last).contains(&period)) {
+                selected.push((row, period));
+            }
+        }
+        if selected.is_empty() {
+            continue;
+        }
+        let mut series = strings(group.get_column_reader(series_at)?, rows)?;
+        let columns = fields
+            .iter()
+            .map(|column| match column {
+                Some(column) => integers(group.get_column_reader(*column)?, rows, true),
+                None => Ok(vec![None; rows]),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut current: Option<(String, BTreeMap<u64, Row>)> = None;
+        for (row, period) in selected {
+            let name = std::mem::take(&mut series[row]);
+            let cells = columns.iter().map(|column| column[row]).collect();
+            if let Some((active, map)) = current.as_mut() {
+                if *active == name {
+                    map.insert(period, cells);
+                    continue;
+                }
+                let (prev_name, prev_map) = current.take().unwrap_or_default();
+                target.entry(prev_name).or_default().extend(prev_map);
+            }
+            let mut map = BTreeMap::new();
+            map.insert(period, cells);
+            current = Some((name, map));
+        }
+        if let Some((prev_name, prev_map)) = current {
+            target.entry(prev_name).or_default().extend(prev_map);
+        }
+    }
+    Ok(())
+}
+
 fn load_range(
     root: &Path,
     kind: &Kind,
@@ -416,12 +600,37 @@ fn load_range(
     }
     let bytes = wayline_support::read(path, CHUNK_LIMIT)
         .with_context(|| format!("Cannot read history chunk {}.", path.display()))?;
-    if let Ok(chunk) = decode_range(kind, step, bytes, range) {
+    if let Ok(mut chunk) = decode_range(kind, step, bytes, range) {
+        overlay_wal_chunk(path, kind.fields.len(), range, &mut chunk);
         return Ok(chunk);
     }
     set_aside(path)?;
+    remove_wal(path);
     note(root, DAMAGED)?;
     Ok(Chunk::new())
+}
+
+fn load_series_range(
+    root: &Path,
+    kind: &Kind,
+    step: u64,
+    path: &Path,
+    range: Option<(u64, u64)>,
+    target: &mut Series,
+) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let bytes = wayline_support::read(path, CHUNK_LIMIT)
+        .with_context(|| format!("Cannot read history chunk {}.", path.display()))?;
+    if decode_into_series(kind, step, bytes, range, target).is_ok() {
+        overlay_wal_series(path, kind.fields.len(), range, target);
+        return Ok(());
+    }
+    set_aside(path)?;
+    remove_wal(path);
+    note(root, DAMAGED)?;
+    Ok(())
 }
 
 fn load(root: &Path, kind: &Kind, step: u64, path: &Path) -> Result<Chunk> {
@@ -437,12 +646,15 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn save(kind: &Kind, tier: &Tier, path: &Path, chunk: &Chunk) -> Result<()> {
     if chunk.is_empty() {
+        remove_wal(path);
         return match fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         };
     }
-    write(path, &encode(kind, tier, chunk)?)
+    write(path, &encode(kind, tier, chunk)?)?;
+    remove_wal(path);
+    Ok(())
 }
 
 fn starts(dir: &Path, step: u64) -> Vec<u64> {
@@ -518,6 +730,16 @@ fn merge(root: &Path, kind: &Kind, tier: &Tier, rows: Chunk, replace: bool) -> R
     }
     for (start, rows) in grouped {
         let path = chunk_path(&dir, start, tier.step);
+        if tier.step == BUCKET_SECONDS && !replace && path.exists() {
+            let encoded = encode_wal(&rows)?;
+            let existing = fs::metadata(wal_path(&path)).map_or(0, |meta| meta.len());
+            if existing.saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
+                < WAL_COMPACT_BYTES
+            {
+                append_wal(&path, &encoded)?;
+                continue;
+            }
+        }
         let mut chunk = load(root, kind, tier.step, &path)?;
         let before = chunk.len();
         let mut changed = false;
@@ -528,7 +750,7 @@ fn merge(root: &Path, kind: &Kind, tier: &Tier, rows: Chunk, replace: bool) -> R
                 chunk.entry(key).or_insert(row);
             }
         }
-        if changed || chunk.len() != before {
+        if changed || chunk.len() != before || wal_path(&path).exists() {
             save(kind, tier, &path, &chunk)?;
         }
     }
@@ -564,9 +786,16 @@ fn latest(root: &Path, kind: &Kind, tier: &Tier) -> Result<Option<u64>> {
     let bytes = wayline_support::read(&path, CHUNK_LIMIT)
         .with_context(|| format!("Cannot read history chunk {}.", path.display()))?;
     if let Ok(found) = latest_in_bytes(tier.step, bytes) {
-        return Ok(found);
+        let wal = wal_latest(&path);
+        return Ok(match (found, wal) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        });
     }
     set_aside(&path)?;
+    remove_wal(&path);
     note(root, DAMAGED)?;
     Ok(None)
 }
@@ -619,7 +848,9 @@ fn expire(root: &Path, kind: &Kind, days: u32, now: u64) -> Result<()> {
         let dir = tier_dir(root, kind, tier.step);
         for start in starts(&dir, tier.step) {
             if kept == 0 || (start + tier.span) * tier.step <= now.saturating_sub(kept) {
-                fs::remove_file(chunk_path(&dir, start, tier.step))?;
+                let path = chunk_path(&dir, start, tier.step);
+                remove_wal(&path);
+                fs::remove_file(path)?;
             }
         }
     }
@@ -722,6 +953,7 @@ fn enforce(root: &Path) -> Result<()> {
         if total <= limit {
             break;
         }
+        remove_wal(&path);
         fs::remove_file(path)?;
         total = total.saturating_sub(bytes);
         evicted = true;
@@ -789,8 +1021,20 @@ pub fn series(
     live: &[Entry],
 ) -> Result<Series> {
     let mut found = Series::new();
-    for ((series, period), row) in rows_in(root, kind, &tier(step), (first, last))? {
-        found.entry(series).or_default().insert(period, row);
+    let active_tier = tier(step);
+    let dir = tier_dir(root, kind, active_tier.step);
+    for start in starts(&dir, active_tier.step) {
+        if start > last || start + active_tier.span <= first {
+            continue;
+        }
+        load_series_range(
+            root,
+            kind,
+            active_tier.step,
+            &chunk_path(&dir, start, active_tier.step),
+            Some((first, last)),
+            &mut found,
+        )?;
     }
     let ratio = step / BUCKET_SECONDS;
     let periods = live.iter().map(|entry| entry.at / BUCKET_SECONDS);

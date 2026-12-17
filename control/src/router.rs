@@ -426,12 +426,12 @@ fn with_endpoints(found: Vec<Found>, endpoints: Endpoints) -> Vec<PathInfo> {
                 } else if endpoints == Endpoints::Omit {
                     (None, String::new())
                 } else {
-                    match crate::netlink::wireguard_endpoint(&path.interface) {
-                        Ok(crate::netlink::PeerEndpoint::V4(address)) => {
+                    match wayline_support::netlink::wireguard_endpoint(&path.interface) {
+                        Ok(wayline_support::netlink::PeerEndpoint::V4(address)) => {
                             (Some(Target::Address(address)), String::new())
                         }
-                        Ok(crate::netlink::PeerEndpoint::V6) => (None, IPV6.into()),
-                        Ok(crate::netlink::PeerEndpoint::None) => (None, NO_PEER.into()),
+                        Ok(wayline_support::netlink::PeerEndpoint::V6) => (None, IPV6.into()),
+                        Ok(wayline_support::netlink::PeerEndpoint::None) => (None, NO_PEER.into()),
                         Err(_) => {
                             let listing = fallback.get_or_insert_with(|| {
                                 wayline_support::text(

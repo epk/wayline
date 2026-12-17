@@ -23,7 +23,7 @@ const OPENWRT_FILES: [&str; 7] = [
     "/www/luci-static/resources/view/wayline/index.js",
     "/usr/share/luci/menu.d/luci-app-wayline.json",
     "/usr/share/rpcd/acl.d/luci-app-wayline.json",
-    "/usr/libexec/rpcd/wayline",
+    "/usr/sbin/wayline-ctl",
     "/etc/wayline/release.pub",
     "/usr/sbin/waylined",
 ];

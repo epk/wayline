@@ -182,9 +182,6 @@ pub fn build(version: &str) -> Result<()> {
     ] {
         std::os::unix::fs::symlink(source, root.join(directory).join(alias))?;
     }
-    let rpcd = root.join("usr/libexec/rpcd");
-    fs::create_dir_all(&rpcd)?;
-    std::os::unix::fs::symlink("/usr/sbin/wayline-ctl", rpcd.join("wayline"))?;
     let binaries = root.join("usr/sbin");
     fs::create_dir_all(&binaries)?;
     for name in ["waylined", "wayline-ctl"] {
@@ -422,8 +419,10 @@ fn install_chunks(source: &Path, destination: &Path) -> Result<()> {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("js"))
         {
+            let data = fs::read(&path)?;
+            fs::write(destination.join(&name), &data)?;
             let mut gzip = GzEncoder::new(Vec::new(), Compression::best());
-            gzip.write_all(&fs::read(&path)?)?;
+            gzip.write_all(&data)?;
             fs::write(destination.join(format!("{name}.gz")), gzip.finish()?)?;
         }
     }
@@ -500,7 +499,7 @@ mod tests {
             .map(|item| Ok(item?.file_name().to_string_lossy().into_owned()))
             .collect::<anyhow::Result<_>>()?;
         names.sort();
-        assert_eq!(names, ["core-abc.js.gz", "core-abc.js.zst"]);
+        assert_eq!(names, ["core-abc.js", "core-abc.js.gz", "core-abc.js.zst"]);
         fs::remove_file(source.join("core-abc.js.zst"))?;
         assert!(install_chunks(&source, &directory.path().join("other")).is_err());
         Ok(())
