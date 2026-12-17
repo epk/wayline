@@ -10,6 +10,8 @@ use wayline_support::{FIRMWARE_CONTRACTS, netlink};
 
 pub const MAX_TUNNELS: usize = 8;
 pub const OPENWRT_EXIT_PRIORITY: u32 = 6100;
+const OPENWRT_DNS_PRIORITY: u32 = 6105;
+const OPENWRT_DNS_MARK: &str = "0x5300";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -353,12 +355,12 @@ pub fn call<T: DeserializeOwned>(method: &str, params: &Value) -> Result<T> {
     Ok(reply.result)
 }
 
-fn parse_exit_rule(output: &str) -> (Option<u32>, String) {
-    let prefix = format!("{OPENWRT_EXIT_PRIORITY}:");
-    let Some(line) = output
-        .lines()
-        .find(|line| line.trim_start().starts_with(&prefix))
-    else {
+fn parse_rule_table(output: &str, priority: u32, required: Option<&str>) -> (Option<u32>, String) {
+    let prefix = format!("{priority}:");
+    let Some(line) = output.lines().find(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with(&prefix) && required.is_none_or(|token| trimmed.contains(token))
+    }) else {
         return (None, String::new());
     };
     let mut tokens = line.split_whitespace();
@@ -370,6 +372,10 @@ fn parse_exit_rule(output: &str) -> (Option<u32>, String) {
         }
     };
     (table, line.trim().to_owned())
+}
+
+fn parse_exit_rule(output: &str) -> (Option<u32>, String) {
+    parse_rule_table(output, OPENWRT_EXIT_PRIORITY, None)
 }
 
 thread_local! {
@@ -476,37 +482,113 @@ pub fn openwrt_list() -> Result<List> {
     })
 }
 
-pub fn openwrt_select_exit(target_table: u32, lan_device: &str) -> Result<()> {
-    let current = openwrt_active_table()?;
-    if current == Some(target_table) {
-        return Ok(());
+fn sync_dns_rule(target_table: u32, target: &str) -> bool {
+    let Ok(output) = wayline_support::text("ip", &["rule", "show"], 32_768, 3) else {
+        return false;
+    };
+    let marker = format!("fwmark {OPENWRT_DNS_MARK}");
+    let Some(current) = parse_rule_table(&output, OPENWRT_DNS_PRIORITY, Some(&marker)).0 else {
+        return false;
+    };
+    if current == target_table {
+        return true;
     }
-    let priority = OPENWRT_EXIT_PRIORITY.to_string();
-    let target = target_table.to_string();
-    wayline_support::text(
+    let priority = OPENWRT_DNS_PRIORITY.to_string();
+    let added = wayline_support::text(
         "ip",
         &[
-            "rule", "add", "iif", lan_device, "lookup", &target, "priority", &priority,
+            "rule",
+            "add",
+            "fwmark",
+            OPENWRT_DNS_MARK,
+            "lookup",
+            target,
+            "priority",
+            &priority,
         ],
         8192,
         4,
     )
-    .context("Could not add the OpenWrt exit routing rule.")?;
-    if let Some(previous) = current {
-        let old = previous.to_string();
+    .is_ok();
+    if added {
+        let old = current.to_string();
         let _ = wayline_support::text(
             "ip",
             &[
-                "rule", "del", "iif", lan_device, "lookup", &old, "priority", &priority,
+                "rule",
+                "del",
+                "fwmark",
+                OPENWRT_DNS_MARK,
+                "lookup",
+                &old,
+                "priority",
+                &priority,
             ],
             8192,
             4,
         );
     }
-    ensure!(
-        openwrt_active_table()? == Some(target_table),
-        "Exit routing rule verification failed."
-    );
+    true
+}
+
+fn persist_rule_lookup(section: &str, target: &str) -> bool {
+    let check = format!("network.{section}");
+    if wayline_support::text("uci", &["-q", "get", &check], 256, 2).is_err() {
+        return false;
+    }
+    let key = format!("network.{section}.lookup");
+    if wayline_support::text("uci", &["-q", "get", &key], 256, 2)
+        .is_ok_and(|value| value.trim() == target)
+    {
+        return false;
+    }
+    let setting = format!("{key}={target}");
+    wayline_support::text("uci", &["set", &setting], 4096, 4).is_ok()
+}
+
+fn persist_openwrt_exit(target: &str, has_dns_rule: bool) {
+    let mut dirty = persist_rule_lookup("lan_vpn", target);
+    if has_dns_rule {
+        dirty |= persist_rule_lookup("dnsproxy_vpn", target);
+    }
+    if dirty {
+        let _ = wayline_support::text("uci", &["commit", "network"], 4096, 4);
+        forget_network_uci();
+    }
+}
+
+pub fn openwrt_select_exit(target_table: u32, lan_device: &str) -> Result<()> {
+    let current = openwrt_active_table()?;
+    let target = target_table.to_string();
+    if current != Some(target_table) {
+        let priority = OPENWRT_EXIT_PRIORITY.to_string();
+        wayline_support::text(
+            "ip",
+            &[
+                "rule", "add", "iif", lan_device, "lookup", &target, "priority", &priority,
+            ],
+            8192,
+            4,
+        )
+        .context("Could not add the OpenWrt exit routing rule.")?;
+        if let Some(previous) = current {
+            let old = previous.to_string();
+            let _ = wayline_support::text(
+                "ip",
+                &[
+                    "rule", "del", "iif", lan_device, "lookup", &old, "priority", &priority,
+                ],
+                8192,
+                4,
+            );
+        }
+        ensure!(
+            openwrt_active_table()? == Some(target_table),
+            "Exit routing rule verification failed."
+        );
+    }
+    let has_dns_rule = sync_dns_rule(target_table, &target);
+    persist_openwrt_exit(&target, has_dns_rule);
     Ok(())
 }
 
@@ -706,6 +788,22 @@ mod tests {
         assert_eq!(
             parse_exit_rule("0:\tfrom all lookup local\n"),
             (None, String::new())
+        );
+
+        let dns_rules =
+            "6100:\tfrom all iif br-lan lookup 101 \n6105:\tfrom all fwmark 0x5300 lookup 101 \n";
+        assert_eq!(
+            super::parse_rule_table(dns_rules, 6105, Some("fwmark 0x5300")).0,
+            Some(101)
+        );
+        assert_eq!(
+            super::parse_rule_table(
+                "6105:\tfrom all iif eth0 lookup 101 \n",
+                6105,
+                Some("fwmark 0x5300")
+            )
+            .0,
+            None
         );
     }
 }
