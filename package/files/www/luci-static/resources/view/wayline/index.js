@@ -19,7 +19,7 @@ async function callWayline(_object, method, params, timeout) {
 		? {}
 		: { payload: JSON.stringify(params || {}) };
 	try {
-		const res = await fetch(rpc.getBaseURL() + '/wayline.' + method, {
+		const res = await fetch(rpc.getBaseURL(), {
 			method: 'POST',
 			credentials: 'same-origin',
 			headers: { 'Content-Type': 'application/json' },
