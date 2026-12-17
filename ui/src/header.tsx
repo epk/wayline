@@ -41,32 +41,41 @@ export function Header() {
   const version = state.value.version || bundleVersion;
   const live = offset.value === 0;
   const preset = ranges.value.some((r) => r.minutes === range.value) ? String(range.value) : null;
+  const problems = chips.value.filter((c) => c.tone === 'down' || c.tone === 'degraded');
   return (
     <header className="wl-header">
       <div className="wl-title">
         <h1>
           Wayline <span className="wl-version wl-num">{version}</span>
         </h1>
-        <p className="wl-muted">
-          Path latency, loss and exit selection, upstream Wi-Fi and router telemetry.
-        </p>
+        <span className={'wl-live' + (live ? ' wl-live-on' : '')}>
+          {live ? 'Live' : 'Historical'}
+        </span>
       </div>
       <ul className="wl-chips" aria-label="Health summary, worst first">
-        {chips.value.map((c) => (
-          <li key={c.id}>
-            <Button
-              className={'wl-chip wl-chip-' + c.tone}
-              title={c.reason}
-              onClick={() => setView(target[c.id])}
-            >
-              <Badge tone={c.tone as Tone}>{c.label}</Badge>
-              <span className="wl-chip-text">
-                <span className="wl-sr">: {toneLabel[c.tone]}, </span>
-                {c.text}
-              </span>
-            </Button>
+        {problems.length ? (
+          problems.map((c) => (
+            <li key={c.id}>
+              <Button
+                className={'wl-chip wl-chip-' + c.tone}
+                title={c.reason}
+                onClick={() => setView(target[c.id])}
+              >
+                <Badge tone={c.tone as Tone}>{c.label}</Badge>
+                <span className="wl-chip-text">
+                  <span className="wl-sr">: {toneLabel[c.tone]}, </span>
+                  {c.text}
+                </span>
+              </Button>
+            </li>
+          ))
+        ) : (
+          <li>
+            <span className="wl-chip wl-chip-ok">
+              <Badge tone="ok">All healthy</Badge>
+            </span>
           </li>
-        ))}
+        )}
       </ul>
       <div className="wl-controls">
         <div className="wl-seg wl-nav" role="group" aria-label="Move through history">
@@ -99,6 +108,9 @@ export function Header() {
             </SegmentedControlItem>
           ))}
         </SegmentedControl>
+        <span className="wl-window wl-muted">
+          <span className="wl-num">{windowText()}</span> · {scaleNote()}
+        </span>
         <Button
           className="wl-button wl-settings"
           disabled={!can.value.configure}
@@ -107,12 +119,6 @@ export function Header() {
           Settings
         </Button>
       </div>
-      <p className="wl-window wl-muted">
-        <span className={'wl-live' + (live ? ' wl-live-on' : '')}>
-          {live ? 'Live' : 'Historical'}
-        </span>{' '}
-        <span className="wl-num">{windowText()}</span> · {scaleNote()}
-      </p>
     </header>
   );
 }

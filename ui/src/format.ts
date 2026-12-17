@@ -9,7 +9,9 @@ export const fixed = (value: Num | undefined, digits = 2): string =>
   finite(value) ? value.toFixed(digits) : dash;
 
 export const ms = (value: Num | undefined): string =>
-  finite(value) ? value.toFixed(2) + ' ms' : dash;
+  finite(value)
+    ? (Math.abs(value) < 10 ? value.toFixed(1) : String(Math.round(value))) + ' ms'
+    : dash;
 
 export const percent = (value: Num | undefined): string =>
   finite(value) ? (value < 10 ? value.toFixed(1) : String(Math.round(value))) + ' %' : dash;

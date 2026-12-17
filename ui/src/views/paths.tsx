@@ -85,7 +85,11 @@ export const seriesColor = (id: string): string => {
 
 export const seriesName = (line: { id: string; name: string }): string => {
   if (line.id === 'wan') return 'Direct internet (no VPN)';
-  if (isUplink(line.id)) return line.id.slice(uplinkPrefix.length) + ' uplink';
+  if (isUplink(line.id)) {
+    const raw = line.id.slice(uplinkPrefix.length);
+    const label = friendlyUplink(line.id, raw, '');
+    return label.sub ? label.title + ' (' + label.sub + ')' : label.title;
+  }
   return line.name;
 };
 
@@ -113,7 +117,7 @@ function StopDialog() {
       alert
     >
       <h2>Stop {name}?</h2>
-      <p>Traffic may bypass the VPN. GL.iNet traffic policy applies while the tunnel is stopped.</p>
+      <p>Traffic may bypass the VPN while the tunnel is stopped.</p>
       <div className="wl-actions">
         <Button className="wl-button" onClick={() => (pendingStop.value = '')}>
           Keep running

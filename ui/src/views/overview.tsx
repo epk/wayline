@@ -1,5 +1,5 @@
 import { Button } from '@ui-sdk/react/button';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { IncidentList, tunnelName } from '../common.tsx';
 import {
   activeUplink,
@@ -33,6 +33,8 @@ import {
 } from '../format.ts';
 import {
   busy,
+  busyAction,
+  busyTunnel,
   can,
   enableSetting,
   exitTunnel,
@@ -40,24 +42,96 @@ import {
   primary,
   primarySelected,
   ready,
+  selectable,
   selectedTarget,
+  selectExit,
   setView,
   state,
   wanAvailable,
 } from '../store.ts';
-import {
-  Badge,
-  CALL_QUALITY,
-  Explain,
-  Facts,
-  Mos,
-  MosExplain,
-  scaleNote,
-  Strip,
-  Tag,
-  When,
-  type Tone,
-} from '../ui.tsx';
+import { Badge, CALL_QUALITY, Facts, Mos, scaleNote, Strip, Tag, When, type Tone } from '../ui.tsx';
+
+function CopyIp(props: { ip: string; unverified?: boolean }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.ip).then(
+      () => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      },
+      () => {},
+    );
+  };
+  return (
+    <button
+      type="button"
+      className="wl-ip-copy wl-num"
+      title={
+        props.unverified ? 'Click to copy exit IP (read over plain HTTP).' : 'Click to copy exit IP'
+      }
+      onClick={copy}
+    >
+      <span>{props.ip}</span>
+      <span className="wl-ip-copy-hint">{copied ? 'Copied' : 'Copy'}</span>
+    </button>
+  );
+}
+
+function ExitSwitcher() {
+  const s = state.value;
+  if (!s.tunnels.length) return null;
+  const auto = s.auto;
+  const autoPool = new Set(s.config.autoTunnels || []);
+  const autoLabel = !auto.enabled
+    ? 'Manual switching'
+    : auto.needsAttention
+      ? 'Auto-switch paused'
+      : auto.paused
+        ? 'Auto-switch paused (manual exit)'
+        : 'Auto-switch on';
+  return (
+    <div className="wl-exit-switcher" role="group" aria-label="Switch VPN exit">
+      <div className="wl-exit-pills">
+        {s.tunnels.map((t) => {
+          const isSwitching =
+            busy.value && busyAction.value === 'select' && busyTunnel.value === t.id;
+          const isManualOnly = auto.enabled && !autoPool.has(t.monitorId);
+          const canSwitch = !busy.value && !t.preferred && selectable(t) && can.value.select;
+          const dotTone = !t.enabled ? 'off' : t.connected ? 'ok' : 'down';
+          const rtt = finite(t.median)
+            ? ms(t.median)
+            : t.connected
+              ? '—'
+              : t.enabled
+                ? 'Down'
+                : 'Off';
+          return (
+            <Button
+              key={t.id}
+              className={'wl-exit-pill' + (t.preferred ? ' wl-exit-pill-active' : '')}
+              disabled={!canSwitch && !t.preferred}
+              aria-pressed={t.preferred}
+              title={
+                t.preferred
+                  ? t.name + ' is the active exit'
+                  : t.selectReason || 'Switch exit to ' + t.name
+              }
+              onClick={() => {
+                if (canSwitch) void selectExit(t);
+              }}
+            >
+              <span className={'wl-dot wl-dot-' + dotTone} aria-hidden="true" />
+              <span className="wl-exit-pill-name">{t.name}</span>
+              <span className="wl-exit-pill-rtt wl-num">{isSwitching ? 'Switching…' : rtt}</span>
+              {isManualOnly && <span className="wl-exit-pill-tag">Manual</span>}
+            </Button>
+          );
+        })}
+      </div>
+      <span className="wl-exit-auto wl-muted wl-small">{autoLabel}</span>
+    </div>
+  );
+}
 
 function Hero() {
   const s = state.value;
@@ -77,23 +151,17 @@ function Hero() {
   const wanEgress = egressFor('wan');
   const heroEgress = exit ? egressFor(exit.id) : wanEgress;
   const uplink = activeUplink.value;
-  const wanInterface = (uplink && uplink.interface) || (wanEgress && wanEgress.interface) || 'WAN';
-  const route = (name: string, via: string) => (name ? name + ', through ' : 'Through ') + via;
-  const columns = [
-    {
-      label: 'Current exit',
-      egress: heroEgress,
-      route: route(place(heroEgress?.location), exit ? exit.name : wanInterface + ' without VPN'),
-      latency: exitLatency,
-    },
-  ];
-  if (s.config.directWan && exit && wanEgress && (wanEgress.ip || wanEgress.error))
-    columns.push({
-      label: 'Without VPN',
-      egress: wanEgress,
-      route: route(place(wanEgress.location), wanInterface),
-      latency: direct,
-    });
+  const uplinkFriendly = uplink ? friendlyUplink(uplink.id, uplink.interface, uplink.device) : null;
+  const wanLabel = uplinkFriendly
+    ? uplinkFriendly.sub
+      ? uplinkFriendly.title + ' · ' + uplinkFriendly.sub
+      : uplinkFriendly.title
+    : (wanEgress && wanEgress.interface) || 'WAN';
+  const heroIp = heroEgress && !heroEgress.error ? heroEgress.ip : '';
+  const heroUnverified = Boolean(heroIp && !heroEgress?.verified);
+  const heroPlace = place(heroEgress?.location);
+  const wanIp = wanEgress && !wanEgress.error ? wanEgress.ip : '';
+  const wanPlace = place(wanEgress?.location);
   let comparison: {
     sentence: string;
     bars: { name: string; cls: string; width: string; text: string }[];
@@ -102,9 +170,9 @@ function Hero() {
   if (exit && finite(exitLatency) && finite(direct)) {
     const diff = exitLatency - direct;
     const scale = Math.max(exitLatency, direct) || 1;
-    let sentence = 'About the same as going direct.';
-    if (diff >= 1) sentence = 'The VPN adds ' + diff.toFixed(2) + ' ms.';
-    else if (diff <= -1) sentence = 'The VPN is ' + (-diff).toFixed(2) + ' ms faster.';
+    let sentence = 'About the same latency as direct.';
+    if (diff >= 1) sentence = 'VPN adds ' + ms(diff) + ' over direct.';
+    else if (diff <= -1) sentence = 'VPN is ' + ms(-diff) + ' faster than direct.';
     comparison = {
       sentence,
       bars: [
@@ -123,43 +191,58 @@ function Hero() {
   return (
     <section className="wl-panel wl-hero" aria-label="Exit addresses">
       <div className="wl-hero-grid">
-        {columns.map((c, i) => {
-          const ip = c.egress && !c.egress.error ? c.egress.ip : '';
-          const unverified = ip && !c.egress?.verified;
-          return (
-            <div key={c.label} className={i ? 'wl-hero-secondary' : 'wl-hero-primary'}>
-              <p className="wl-label">
-                {c.label}
-                {unverified && (
-                  <span title="Read over plain HTTP, so the network path can change it.">
-                    {' '}
-                    (unverified)
-                  </span>
-                )}
-              </p>
-              {ip ? (
-                <p className="wl-hero-ip wl-num">{ip}</p>
+        <div className="wl-hero-primary">
+          <p className="wl-label">Current exit</p>
+          <div className="wl-hero-headline">
+            <span className="wl-hero-name">{exit ? exit.name : wanLabel + ' (no VPN)'}</span>
+            {exitLatency !== null && (
+              <span className="wl-hero-rtt wl-num" title={'Median to ' + selectedTarget.value}>
+                {ms(exitLatency)}
+              </span>
+            )}
+          </div>
+          <div className="wl-hero-meta">
+            {heroPlace && <span className="wl-muted">{heroPlace}</span>}
+            {heroIp ? (
+              <CopyIp ip={heroIp} unverified={heroUnverified} />
+            ) : (
+              <span className="wl-muted" title={heroEgress?.error || undefined}>
+                {heroEgress?.error ? 'Exit IP unavailable' : 'Checking exit IP…'}
+              </span>
+            )}
+          </div>
+        </div>
+        {s.config.directWan && exit && wanEgress && (wanEgress.ip || wanEgress.error) && (
+          <div className="wl-hero-secondary">
+            <p className="wl-label">Without VPN</p>
+            <div className="wl-hero-headline">
+              <span className="wl-hero-name-sub">{wanLabel}</span>
+              {direct !== null && <span className="wl-hero-rtt-sub wl-num">{ms(direct)}</span>}
+            </div>
+            <div className="wl-hero-meta">
+              {wanPlace && <span className="wl-muted">{wanPlace}</span>}
+              {wanIp ? (
+                <CopyIp ip={wanIp} unverified={!wanEgress.verified} />
               ) : (
-                <p
-                  className="wl-hero-ip wl-hero-pending wl-muted"
-                  title={c.egress?.error || undefined}
-                >
-                  {c.egress?.error ? 'Exit address unavailable' : 'Checking exit address…'}
-                </p>
-              )}
-              <p>{c.route}</p>
-              {c.latency !== null && (
-                <p className="wl-num wl-muted">
-                  {c.latency.toFixed(2)} ms to {selectedTarget.value}
-                </p>
+                <span className="wl-muted" title={wanEgress.error || undefined}>
+                  {wanEgress.error ? 'Direct IP unavailable' : 'Checking…'}
+                </span>
               )}
             </div>
-          );
-        })}
+          </div>
+        )}
       </div>
+      <ExitSwitcher />
       {comparison && (
         <div className="wl-hero-compare">
-          <p>{comparison.sentence}</p>
+          <div className="wl-hero-compare-head">
+            <span>{comparison.sentence}</span>
+            {checked > 0 && (
+              <span className="wl-muted wl-small">
+                Checked <When at={checked * 1000} />
+              </span>
+            )}
+          </div>
           <div className="wl-bars" role="img" aria-label={comparison.label}>
             {comparison.bars.map((b) => (
               <div key={b.name} className="wl-bar-row">
@@ -173,15 +256,6 @@ function Hero() {
           </div>
         </div>
       )}
-      <p className="wl-muted wl-small">
-        {checked ? (
-          <>
-            Exit addresses checked <When at={checked * 1000} />
-          </>
-        ) : (
-          'Checking exit addresses…'
-        )}
-      </p>
     </section>
   );
 }
@@ -312,7 +386,6 @@ function InternetCard(props: { item: Health }) {
           )}
           <PathFacts p={p} target={primary.value} />
           <StripFor id="wan" name={u?.interface || 'Direct internet'} />
-          <MosExplain inputs="Inputs: live median latency and jitter of the active uplink, and its recent loss (or the selected range when the router does not report a recent probe count)." />
         </>
       )}
     </Card>
@@ -323,7 +396,6 @@ function VpnCard(props: { item: Health }) {
   const s = state.value;
   const t = exitTunnel.value;
   const p = vpn.value;
-  const egress = t ? egressFor(t.id) : null;
   const auto = s.auto;
   const autoText = !auto.enabled
     ? 'Off'
@@ -352,13 +424,6 @@ function VpnCard(props: { item: Health }) {
         <>
           <p className="wl-card-sub">
             <strong>{t.name}</strong> <Tag>Active exit</Tag>
-            <span className="wl-muted wl-block">
-              {egress && egress.ip && !egress.error
-                ? 'Egress ' +
-                  egress.ip +
-                  (place(egress.location) ? ' · ' + place(egress.location) : '')
-                : egress?.error || 'Checking egress address…'}
-            </span>
           </p>
           <PathFacts p={p} target={primary.value} />
           <StripFor id={t.id} name={t.name} />
@@ -374,9 +439,6 @@ function VpnCard(props: { item: Health }) {
           </span>
         )}
       </p>
-      {p && (
-        <MosExplain inputs="Inputs: the exit tunnel's live median latency, jitter, and lost / sent probes in the recent window." />
-      )}
     </Card>
   );
 }
@@ -560,14 +622,6 @@ export function OverviewView() {
         {state.value.wifi.radio !== false && <WifiCard item={by('wifi')} />}
         <RouterCard item={by('router')} />
       </div>
-      <Explain summary="How health states are decided">
-        <p>
-          Health states are heuristics: Down means an ongoing incident (every probe lost for at
-          least 15 s) or a disconnected link; Degraded means loss ≥ 1 %, call quality below 3.6, a
-          Wi-Fi metric in its poor band, or router CPU, memory or tracked connections ≥{' '}
-          {routerLimits.cpu} % or temperature ≥ {routerLimits.temperature} °C.
-        </p>
-      </Explain>
       <div className="wl-split">
         <section className="wl-panel" aria-labelledby="wl-ov-incidents">
           <header className="wl-panel-head">
