@@ -78,7 +78,7 @@ fn archive(root: &Path) -> Result<Vec<u8>> {
             let executable = matches!(
                 item.file_name().to_str(),
                 Some("waylined" | "wayline-ctl" | "postinst" | "prerm" | "95-wayline")
-            ) || relative == Path::new("usr/libexec/rpcd/wayline");
+            );
             let mode = if executable { 0o755 } else { 0o644 };
             let mut data = header(mode, item.metadata()?.len());
             builder.append_data(&mut data, relative, fs::File::open(item.path())?)?;
@@ -182,6 +182,9 @@ pub fn build(version: &str) -> Result<()> {
     ] {
         std::os::unix::fs::symlink(source, root.join(directory).join(alias))?;
     }
+    let rpcd = root.join("usr/libexec/rpcd");
+    fs::create_dir_all(&rpcd)?;
+    std::os::unix::fs::symlink("/usr/sbin/wayline-ctl", rpcd.join("wayline"))?;
     let binaries = root.join("usr/sbin");
     fs::create_dir_all(&binaries)?;
     for name in ["waylined", "wayline-ctl"] {

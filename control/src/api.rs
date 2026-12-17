@@ -655,12 +655,14 @@ pub fn state() -> Result<State> {
         compat,
         ..
     } = discovery;
-    let known = history::known_prefixes();
-    let without_history = tunnels
-        .iter_mut()
-        .filter(|tunnel| !tunnel.history_available);
-    for tunnel in without_history {
-        tunnel.history_available = known.contains(&router::tunnel_prefix(&tunnel.monitor_id));
+    if tunnels.iter().any(|tunnel| !tunnel.history_available) {
+        let known = history::known_prefixes();
+        for tunnel in tunnels
+            .iter_mut()
+            .filter(|tunnel| !tunnel.history_available)
+        {
+            tunnel.history_available = known.contains(&router::tunnel_prefix(&tunnel.monitor_id));
+        }
     }
     let auto_paused = config.auto_exit
         && !tunnels.iter().any(|tunnel| {
@@ -931,18 +933,8 @@ pub fn apply(id: &str, expected_revision: &str, selection: Selection) -> Result<
     }
     if native::platform() == native::Platform::OpenWrt {
         let target_table = list.tunnels[index].number;
-        let lan_device = native::bus::<serde_json::Map<String, Value>>(
-            "uci",
-            "get",
-            &json!({"config":"network"}),
-        )
-        .ok()
-        .and_then(|mut map| match map.remove("values") {
-            Some(Value::Object(values)) => Some(values),
-            _ => None,
-        })
-        .map_or_else(
-            || "br-lan".to_owned(),
+        let lan_device = native::network_uci().map_or_else(
+            |_| "br-lan".to_owned(),
             |network| native::openwrt_lan_device(&network),
         );
         native::openwrt_select_exit(target_table, &lan_device)?;

@@ -1,7 +1,9 @@
+use crate::netlink;
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -367,12 +369,40 @@ fn parse_exit_rule(output: &str) -> (Option<u32>, String) {
     (table, line.trim().to_owned())
 }
 
+thread_local! {
+    static NETWORK_UCI: RefCell<Option<Map<String, Value>>> = const { RefCell::new(None) };
+}
+
+pub fn network_uci() -> Result<Map<String, Value>> {
+    if let Some(cached) = NETWORK_UCI.with_borrow(Clone::clone) {
+        return Ok(cached);
+    }
+    let mut response: Map<String, Value> = bus("uci", "get", &json!({"config":"network"}))?;
+    let Some(Value::Object(values)) = response.remove("values") else {
+        anyhow::bail!("Unknown UCI network schema.");
+    };
+    NETWORK_UCI.set(Some(values.clone()));
+    Ok(values)
+}
+
+pub fn forget_network_uci() {
+    NETWORK_UCI.take();
+}
+
 pub fn active_exit_rule() -> Result<String> {
+    if let Ok(found) = netlink::exit_rule(OPENWRT_EXIT_PRIORITY) {
+        return Ok(found.map_or_else(String::new, |rule| {
+            format!("{OPENWRT_EXIT_PRIORITY}:{}:{}", rule.iif, rule.table)
+        }));
+    }
     let output = wayline_support::text("ip", &["rule", "show"], 32_768, 3)?;
     Ok(parse_exit_rule(&output).1)
 }
 
 pub fn openwrt_active_table() -> Result<Option<u32>> {
+    if let Ok(found) = netlink::exit_rule(OPENWRT_EXIT_PRIORITY) {
+        return Ok(found.map(|rule| rule.table));
+    }
     let output = wayline_support::text("ip", &["rule", "show"], 32_768, 3)?;
     Ok(parse_exit_rule(&output).0)
 }
@@ -394,10 +424,7 @@ pub fn openwrt_lan_device(network: &Map<String, Value>) -> String {
 }
 
 pub fn openwrt_list() -> Result<List> {
-    let mut response: Map<String, Value> = bus("uci", "get", &json!({"config":"network"}))?;
-    let Some(Value::Object(network)) = response.remove("values") else {
-        anyhow::bail!("Unknown UCI network schema.");
-    };
+    let network = network_uci()?;
     let active = openwrt_active_table()?;
     let mut tunnels = Vec::new();
     for (id, value) in &network {

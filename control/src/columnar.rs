@@ -225,11 +225,30 @@ fn encode(kind: &Kind, tier: &Tier, chunk: &Chunk) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn timestamps(reader: ColumnReader, rows: usize) -> Result<Vec<i64>> {
+    let ColumnReader::Int64ColumnReader(mut reader) = reader else {
+        anyhow::bail!("The history chunk has a column of the wrong type.");
+    };
+    let mut values = Vec::with_capacity(rows);
+    let mut read = 0;
+    while read < rows {
+        let (records, _, _) = reader.read_records(rows - read, None, None, &mut values)?;
+        ensure!(records > 0, "The history chunk ended early.");
+        read += records;
+    }
+    Ok(values)
+}
+
 pub fn integers(reader: ColumnReader, rows: usize, optional: bool) -> Result<Vec<Option<i64>>> {
     let ColumnReader::Int64ColumnReader(mut reader) = reader else {
         anyhow::bail!("The history chunk has a column of the wrong type.");
     };
-    let (mut values, mut levels) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    let mut values = Vec::with_capacity(rows);
+    let mut levels = if optional {
+        Vec::with_capacity(rows)
+    } else {
+        Vec::new()
+    };
     let mut read = 0;
     while read < rows {
         let (records, _, _) = reader.read_records(
@@ -272,7 +291,12 @@ pub fn strings(reader: ColumnReader, rows: usize) -> Result<Vec<String>> {
         .collect()
 }
 
-fn decode(kind: &Kind, step: u64, bytes: Vec<u8>) -> Result<Chunk> {
+fn decode_range(
+    kind: &Kind,
+    step: u64,
+    bytes: Vec<u8>,
+    range: Option<(u64, u64)>,
+) -> Result<Chunk> {
     let reader = SerializedFileReader::new(Bytes::from(bytes))?;
     let names: Vec<String> = reader
         .metadata()
@@ -291,11 +315,27 @@ fn decode(kind: &Kind, step: u64, bytes: Vec<u8>) -> Result<Chunk> {
         .map(|field| position(field.name))
         .collect();
     let mut chunk = Chunk::new();
+    let divisor = step * 1_000;
     for index in 0..reader.num_row_groups() {
         let group = reader.get_row_group(index)?;
         let rows = usize::try_from(group.metadata().num_rows())?;
-        let series = strings(group.get_column_reader(series_at)?, rows)?;
-        let times = integers(group.get_column_reader(time_at)?, rows, false)?;
+        let times = timestamps(group.get_column_reader(time_at)?, rows)?;
+        let mut selected = Vec::with_capacity(rows);
+        for (row, at) in times.into_iter().enumerate() {
+            let at = u64::try_from(at)?;
+            ensure!(
+                at % divisor == 0,
+                "The history chunk has a time off its step."
+            );
+            let period = at / divisor;
+            if range.is_none_or(|(first, last)| (first..=last).contains(&period)) {
+                selected.push((row, period));
+            }
+        }
+        if selected.is_empty() {
+            continue;
+        }
+        let mut series = strings(group.get_column_reader(series_at)?, rows)?;
         let columns = fields
             .iter()
             .map(|column| match column {
@@ -303,17 +343,41 @@ fn decode(kind: &Kind, step: u64, bytes: Vec<u8>) -> Result<Chunk> {
                 None => Ok(vec![None; rows]),
             })
             .collect::<Result<Vec<_>>>()?;
-        for (row, (name, at)) in series.into_iter().zip(times).enumerate() {
-            let at = u64::try_from(at.context("The history chunk has a row without a time.")?)?;
-            ensure!(
-                at % (step * 1_000) == 0,
-                "The history chunk has a time off its step."
-            );
+        for (row, period) in selected {
+            let name = std::mem::take(&mut series[row]);
             let cells = columns.iter().map(|column| column[row]).collect();
-            chunk.insert((name, at / 1_000 / step), cells);
+            chunk.insert((name, period), cells);
         }
     }
     Ok(chunk)
+}
+
+fn latest_in_bytes(step: u64, bytes: Vec<u8>) -> Result<Option<u64>> {
+    let reader = SerializedFileReader::new(Bytes::from(bytes))?;
+    let time_at = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|column| column.name() == "ts")
+        .context("The history chunk has no ts column.")?;
+    let divisor = step * 1_000;
+    let mut best: Option<u64> = None;
+    for index in 0..reader.num_row_groups() {
+        let group = reader.get_row_group(index)?;
+        let rows = usize::try_from(group.metadata().num_rows())?;
+        for at in timestamps(group.get_column_reader(time_at)?, rows)? {
+            let at = u64::try_from(at)?;
+            ensure!(
+                at % divisor == 0,
+                "The history chunk has a time off its step."
+            );
+            let period = at / divisor;
+            best = Some(best.map_or(period, |current| current.max(period)));
+        }
+    }
+    Ok(best)
 }
 
 pub fn note(root: &Path, text: &str) -> Result<()> {
@@ -340,18 +404,28 @@ pub fn set_aside(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load(root: &Path, kind: &Kind, step: u64, path: &Path) -> Result<Chunk> {
+fn load_range(
+    root: &Path,
+    kind: &Kind,
+    step: u64,
+    path: &Path,
+    range: Option<(u64, u64)>,
+) -> Result<Chunk> {
     if !path.exists() {
         return Ok(Chunk::new());
     }
     let bytes = wayline_support::read(path, CHUNK_LIMIT)
         .with_context(|| format!("Cannot read history chunk {}.", path.display()))?;
-    if let Ok(chunk) = decode(kind, step, bytes) {
+    if let Ok(chunk) = decode_range(kind, step, bytes, range) {
         return Ok(chunk);
     }
     set_aside(path)?;
     note(root, DAMAGED)?;
     Ok(Chunk::new())
+}
+
+fn load(root: &Path, kind: &Kind, step: u64, path: &Path) -> Result<Chunk> {
+    load_range(root, kind, step, path, None)
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -422,11 +496,13 @@ fn rows_in(root: &Path, kind: &Kind, tier: &Tier, (first, last): (u64, u64)) -> 
         if start > last || start + tier.span <= first {
             continue;
         }
-        found.extend(
-            load(root, kind, tier.step, &chunk_path(&dir, start, tier.step))?
-                .into_iter()
-                .filter(|((_, period), _)| (first..=last).contains(period)),
-        );
+        found.extend(load_range(
+            root,
+            kind,
+            tier.step,
+            &chunk_path(&dir, start, tier.step),
+            Some((first, last)),
+        )?);
     }
     Ok(found)
 }
@@ -481,12 +557,18 @@ fn latest(root: &Path, kind: &Kind, tier: &Tier) -> Result<Option<u64>> {
     let Some(&start) = starts(&dir, tier.step).last() else {
         return Ok(None);
     };
-    Ok(
-        load(root, kind, tier.step, &chunk_path(&dir, start, tier.step))?
-            .keys()
-            .map(|(_, period)| *period)
-            .max(),
-    )
+    let path = chunk_path(&dir, start, tier.step);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = wayline_support::read(&path, CHUNK_LIMIT)
+        .with_context(|| format!("Cannot read history chunk {}.", path.display()))?;
+    if let Ok(found) = latest_in_bytes(tier.step, bytes) {
+        return Ok(found);
+    }
+    set_aside(&path)?;
+    note(root, DAMAGED)?;
+    Ok(None)
 }
 
 struct Window {
@@ -1248,6 +1330,40 @@ mod tests {
         store(root, 30, &TEST, &[entry("a", hour + 2 * HOUR, 2)], later)?;
         let again = parent_inodes(root)?;
         ensure!(files == again, "Unchanged parents were rewritten.");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_range_and_latest_match_full_decode() -> Result<()> {
+        let tier = super::tier(15);
+        let mut chunk = super::Chunk::new();
+        for period in 100..150 {
+            chunk.insert(
+                ("a".to_owned(), period),
+                vec![Some(i64::try_from(period)?), Some(1), Some(2), Some(3)],
+            );
+        }
+        let bytes = super::encode(&TEST, &tier, &chunk)?;
+        let full = super::decode_range(&TEST, 15, bytes.clone(), None)?;
+        ensure!(full.len() == 50, "Full decode lost rows.");
+        let slice = super::decode_range(&TEST, 15, bytes.clone(), Some((120, 129)))?;
+        ensure!(
+            slice.len() == 10,
+            "Slice decode returned {} rows.",
+            slice.len()
+        );
+        for period in 120..=129 {
+            ensure!(
+                slice.get(&("a".to_owned(), period)) == full.get(&("a".to_owned(), period)),
+                "Slice row {period} differed from full decode."
+            );
+        }
+        let empty = super::decode_range(&TEST, 15, bytes.clone(), Some((200, 210)))?;
+        ensure!(empty.is_empty(), "Out-of-range slice was not empty.");
+        ensure!(
+            super::latest_in_bytes(15, bytes)? == Some(149),
+            "Latest period did not match."
+        );
         Ok(())
     }
 }

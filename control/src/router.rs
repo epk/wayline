@@ -413,8 +413,7 @@ fn native_tunnels(
 }
 
 fn with_endpoints(found: Vec<Found>, endpoints: Endpoints) -> Vec<PathInfo> {
-    let listing = (endpoints == Endpoints::Include && found.iter().any(|item| item.wireguard))
-        .then(|| wayline_support::text("wg", &["show", "all", "endpoints"], 16_384, 2));
+    let mut fallback: Option<Result<String>> = None;
     found
         .into_iter()
         .map(
@@ -422,10 +421,29 @@ fn with_endpoints(found: Vec<Found>, endpoints: Endpoints) -> Vec<PathInfo> {
                  mut path,
                  wireguard,
              }| {
-                (path.endpoint, path.endpoint_reason) = match (wireguard, &listing) {
-                    (false, _) => (None, OPENVPN.into()),
-                    (true, None) => (None, String::new()),
-                    (true, Some(listing)) => endpoint(listing, &path.interface),
+                (path.endpoint, path.endpoint_reason) = if !wireguard {
+                    (None, OPENVPN.into())
+                } else if endpoints == Endpoints::Omit {
+                    (None, String::new())
+                } else {
+                    match crate::netlink::wireguard_endpoint(&path.interface) {
+                        Ok(crate::netlink::PeerEndpoint::V4(address)) => {
+                            (Some(Target::Address(address)), String::new())
+                        }
+                        Ok(crate::netlink::PeerEndpoint::V6) => (None, IPV6.into()),
+                        Ok(crate::netlink::PeerEndpoint::None) => (None, NO_PEER.into()),
+                        Err(_) => {
+                            let listing = fallback.get_or_insert_with(|| {
+                                wayline_support::text(
+                                    "wg",
+                                    &["show", "all", "endpoints"],
+                                    16_384,
+                                    2,
+                                )
+                            });
+                            endpoint(listing, &path.interface)
+                        }
+                    }
                 };
                 path
             },
@@ -550,8 +568,15 @@ fn openwrt_tunnels(
 }
 
 fn discover(endpoints: Endpoints) -> Result<Inventory> {
-    let network = uci("network")?;
-    let dump = native::bus::<Dump>("network.interface", "dump", &json!({}));
+    let (network, dump) = std::thread::scope(|scope| {
+        let dump = scope.spawn(|| native::bus::<Dump>("network.interface", "dump", &json!({})));
+        let network = native::network_uci();
+        let dump = dump
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Interface dump failed.")));
+        (network, dump)
+    });
+    let network = network?;
     let interfaces = dump.as_ref().map_or(&[][..], |dump| &dump.interface);
     let (rules, (tunnels, found)) = match native::platform() {
         Platform::Glinet => {
@@ -611,6 +636,7 @@ pub fn inventory_with(endpoints: Endpoints) -> Result<Inventory> {
 
 pub fn forget() {
     CACHE.take();
+    native::forget_network_uci();
 }
 
 pub fn normalize(settings: &mut Settings, inventory: &Inventory) {

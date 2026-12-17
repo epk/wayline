@@ -13,6 +13,7 @@ mod history;
 mod identity;
 mod journal;
 mod native;
+mod netlink;
 mod resolve;
 mod router;
 mod runtime;
@@ -222,10 +223,28 @@ fn human(command: &str, option: Option<&str>) -> Option<Result<bool>> {
 }
 
 fn main() {
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = std::env::args();
+    let invoked = arguments.next().unwrap_or_default();
+    let is_rpcd = Path::new(&invoked)
+        .file_name()
+        .is_some_and(|name| name == "wayline");
     let command = arguments.next().unwrap_or_default();
     let option = arguments.next();
     let third = arguments.next();
+    if is_rpcd
+        && let Some(outcome) = rpcd(
+            (!command.is_empty()).then_some(command.as_str()),
+            option.as_deref(),
+        )
+    {
+        match outcome {
+            Ok(healthy) => std::process::exit(i32::from(!healthy)),
+            Err(error) => {
+                eprintln!("wayline-ctl: {error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
     if command.is_empty() {
         eprintln!("{HELP}");
         std::process::exit(2);
