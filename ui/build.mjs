@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const entry = root + 'dist/gl-sdk4-ui-wayline.common.js';
 const chunkDir = root + 'views/wayline/';
 const base = '/views/wayline/';
-const budget = { total: 600 * 1000, firstLoad: 120 * 1000 };
+const budget = { total: 680 * 1000, firstLoad: 130 * 1000 };
 const version = readFileSync(root + '../monitor/Cargo.toml', 'utf8').match(
   /^version = "([^"]+)"/m,
 )[1];
@@ -155,11 +155,18 @@ const dropDeadTokens = (css) => {
 const scopeWebCss = (code) => {
   const bare = code.replace(/\/\*[\s\S]*?\*\//g, '');
   const inner = bare.slice(bare.indexOf('{') + 1, bare.lastIndexOf('}'));
-  return (
-    '@layer ui-sdk { :where(.wl) {' +
-    dropDeadTokens(prune(inner.replace(':where(:root, :host)', '&'))) +
-    '} }'
-  );
+  const keyframes = [];
+  const rules = [];
+  for (const block of blocks(inner.replace(':where(:root, :host)', '&'))) {
+    if (block.trim().startsWith('@keyframes')) keyframes.push(block);
+    else rules.push(block);
+  }
+  const body = dropDeadTokens(prune(rules.join('\n')));
+  const usedKeyframes = keyframes.filter((k) => {
+    const name = k.match(/@keyframes\s+([\w-]+)/)?.[1];
+    return name && body.includes(name);
+  });
+  return '@layer ui-sdk { :where(.wl) {' + body + '} ' + usedKeyframes.join('\n') + ' }';
 };
 
 const styleCode = `

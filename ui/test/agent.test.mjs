@@ -27,7 +27,11 @@ const until = async (check, what) => {
 };
 
 const entries = () =>
-  page.agent.snapshot().filter((entry) => !entry.offPage && entry.component !== 'more');
+  page.agent
+    .snapshot()
+    .filter(
+      (entry) => !entry.offPage && entry.component !== 'more' && entry.component !== 'closed',
+    );
 
 const run = async (steps) => {
   let result;
