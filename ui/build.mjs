@@ -272,6 +272,7 @@ const visit = (file) => {
   item.seen = true;
   item.moduleIds.forEach((id) => coreModules.add(id));
   item.imports.forEach(visit);
+  item.dynamicImports.forEach(visit);
 };
 visit(probeChunks.find((item) => item.isEntry && item.name === 'core').fileName);
 const chartModule = /[\\/](uplot[\\/]|chart\.tsx|uplot\.css)/;
@@ -309,6 +310,13 @@ const entries = Object.fromEntries(
 const deps = Object.fromEntries(
   files.map((item) => [item.fileName, [...new Set([...item.imports, ...item.dynamicImports])]]),
 );
+const checkCycle = (file, stack = new Set()) => {
+  if (stack.has(file)) throw Error(`Circular chunk dependency: ${[...stack, file].join(' -> ')}`);
+  stack.add(file);
+  for (const dep of deps[file] || []) checkCycle(dep, stack);
+  stack.delete(file);
+};
+Object.keys(deps).forEach((file) => checkCycle(file));
 const sizes = {};
 for (const item of files) {
   const code = Buffer.from(item.code);
@@ -405,6 +413,7 @@ const report = {
     gzip: loader.gzip + sum(all, 'gzip'),
   },
   chunks: sizes,
+  deps,
   entries,
 };
 writeFileSync(root + 'dist/size-report.json', JSON.stringify(report, null, 2) + '\n');

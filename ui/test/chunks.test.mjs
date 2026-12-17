@@ -52,3 +52,17 @@ test('the first load stays within budget and excludes lazy views', () => {
     assert.ok(!report.firstLoad.files.includes(report.entries[name]), name);
   assert.ok(!report.firstLoad.files.some((f) => f.startsWith('chart-')));
 });
+
+test('chunk dependencies are acyclic so the blob loader cannot deadlock', () => {
+  const seen = new Set();
+  const stack = new Set();
+  const visit = (file) => {
+    assert.ok(!stack.has(file), `cycle: ${[...stack, file].join(' -> ')}`);
+    if (seen.has(file)) return;
+    stack.add(file);
+    for (const dep of report.deps?.[file] || []) visit(dep);
+    stack.delete(file);
+    seen.add(file);
+  };
+  for (const file of Object.keys(report.chunks)) visit(file);
+});
